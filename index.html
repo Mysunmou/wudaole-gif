@@ -156,6 +156,10 @@
   .mcard .prev video,.mcard .prev img{width:100%;height:100%;object-fit:contain;display:block}
   .mcard .prev img.poster{position:absolute;inset:0;object-fit:cover}
   .mcard .prev video{position:relative;z-index:1;background:transparent;cursor:pointer}
+  .playbadge{position:absolute;right:10px;bottom:10px;z-index:2;pointer-events:none;
+    background:rgba(27,27,58,.82);color:#fff;font-size:12.5px;font-weight:800;
+    border-radius:999px;padding:5px 12px}
+  .playbadge.hide{display:none}
   .conv-video{position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:0;pointer-events:none;z-index:-1}
   .mcard .mbody{padding:12px 14px 14px;display:flex;flex-direction:column;gap:10px;flex:1}
   .mtags{display:flex;gap:6px;flex-wrap:wrap}
@@ -272,7 +276,7 @@
       </button>
     </div>
 
-    <p class="notes">一帖多张 GIF 会逐张制作、逐张保存，慢网会自动断点续传。制作中可随时取消，不会卡住页面。<br>转换在你的设备上完成，不经过任何服务器。</p>
+    <p class="notes">解析后只预览，不会自动制作。点哪张「保存 GIF」，才转换哪一张，多张逐张点。<br>转换在你的设备上完成，慢网会自动断点续传。</p>
     <div class="status" id="status" role="status" aria-live="polite"></div>
   </div>
 
@@ -289,7 +293,7 @@
       <ol>
         <li>在 X 里打开带 GIF 的帖子，复制链接。</li>
         <li>回到这里点「粘贴」，或把链接粘进输入框，自动解析。</li>
-        <li>等每张 GIF 制作好，点「保存 GIF」；多张就逐张存。</li>
+        <li>先预览，点哪张「保存 GIF」就转换并保存哪张；多张逐张点，不点的不转换。</li>
       </ol>
       <p>解析不到？帖子可能是私密、已删除，或没有 GIF。手机上保存会弹出分享面板，选「保存到相册/文件」；也可以长按做好的 GIF 图片保存。视频帖子会转前 10 秒。</p>
       <p>隐私：X 链接会发给 FxTwitter / VxTwitter 解析媒体地址，GIF 转换只在你的浏览器里完成。</p>
@@ -910,11 +914,9 @@ async function parseLink(raw){
   }
   if (parsing){ pendingRaw = raw; return; }
   if (id === lastParsedId && items.length && items[0].tweetId === id){
-    // Re-tapping 解析 on the same post: retry whatever is not done yet
-    // instead of re-downloading everything.
-    items.forEach(function(m){
-      if (m.state === "failed" || m.state === "cancelled" || m.state === "idle") enqueue(m, false);
-    });
+    // Same post again: just show the previews. Nothing converts until
+    // the user taps 保存 GIF on a card (gifnom-style).
+    setStatus("已解析，点哪张「保存 GIF」就转换哪张", "ok");
     $("results").scrollIntoView({behavior: "smooth", block: "start"});
     return;
   }
@@ -942,19 +944,16 @@ async function parseLink(raw){
         width: m.width, height: m.height, duration: m.duration,
         pos: i, index: i + 1, tweetId: id, gen: parseGen,
         gifBlob: null, gifUrl: null, gifName: "wudaola-" + id + "-" + (i + 1) + ".gif",
-        state: "idle", cancel: false, mp4Blob: null, dl: null,
+        state: "idle", cancel: false, saveAfterMake: false, mp4Blob: null, dl: null,
         abortCtrl: null, session: null, stageText: "", pct: 0,
         startedAt: 0, lastProgressAt: 0, outW: 0, outH: 0
       };
     });
     renderResults(tweet);
-    setStatus("解析成功，共 " + items.length + " 张，逐张制作中…", "ok");
+    setStatus("解析成功，共 " + items.length + " 张。点哪张「保存 GIF」，才转换哪张", "ok");
     $("results").scrollIntoView({behavior: "smooth", block: "start"});
-    // Sequential auto-make, but the parse button is free again right
-    // away and every card can be cancelled or prioritised. (Before, the
-    // button stayed disabled until all GIFs finished, which read as a
-    // frozen page.)
-    items.forEach(function(m){ enqueue(m, false); });
+    // Preview only (like gifnom): parsing never downloads or encodes
+    // anything. Conversion starts per card, on the 保存 GIF tap.
   }catch(e){
     setStatus("解析失败：帖子可能私密/已删除，或网络不通，再点一次「解析」重试", "err");
   }finally{
@@ -978,7 +977,7 @@ function smallThumb(url){
 function renderResults(tweet){
   openPreviewPos = -1;
   $("results").classList.remove("hidden");
-  $("resultsSub").textContent = "共 " + items.length + " 张 GIF，逐张保存。保存前请确认你有权使用。";
+  $("resultsSub").textContent = "共 " + items.length + " 张 GIF。预览不转换，点哪张「保存 GIF」才转换哪张。保存前请确认你有权使用。";
   var tc = $("tweetCard");
   tc.innerHTML =
     '<div class="tweet-head">' +
@@ -1006,14 +1005,15 @@ function renderResults(tweet){
         (thumb ? '<img class="poster" loading="lazy" decoding="async" src="' + escapeHtml(thumb) + '" alt="">' : "") +
         '<video id="prev-' + i + '" data-src="' + escapeHtml(m.url) + '"' +
         (thumb ? ' poster="' + escapeHtml(thumb) + '"' : "") +
-        ' loop muted playsinline preload="none" title="点一下播放预览"></video></div>' +
+        ' loop muted playsinline preload="none" title="点一下播放预览"></video>' +
+        '<span class="playbadge" id="badge-' + i + '">▶ 点预览</span></div>' +
       '<div class="mbody">' +
         '<div class="mtags">' + tags + "</div>" +
         '<div class="progress" id="prog-' + i + '"><div class="bar" id="bar-' + i + '"></div></div>' +
         '<div class="prog-text" id="progtext-' + i + '"></div>' +
         '<div class="gif-out" id="out-' + i + '"></div>' +
         '<div class="btnrow">' +
-          '<button class="btn primary grow" id="save-' + i + '">制作 GIF</button>' +
+          '<button class="btn primary grow" id="save-' + i + '">保存 GIF</button>' +
           '<button class="btn ghost" id="ghost-' + i + '" hidden></button>' +
         "</div>" +
       "</div>";
@@ -1021,22 +1021,32 @@ function renderResults(tweet){
     card.querySelector("#save-" + i).addEventListener("click", function(){ onPrimary(m); });
     card.querySelector("#ghost-" + i).addEventListener("click", function(){ onGhost(m); });
     var prev = card.querySelector("#prev-" + i);
+    var badge = card.querySelector("#badge-" + i);
+    prev.addEventListener("playing", function(){ badge.classList.add("hide"); });
+    prev.addEventListener("pause", function(){ badge.classList.remove("hide"); });
     prev.addEventListener("click", function(){
-      if (!prev.getAttribute("src")){
-        if (items.some(function(x){ return x.state === "making"; })){
-          toast("制作中，先别播预览，会抢下载网速");
-          return;
-        }
-        prev.src = prev.getAttribute("data-src");
-      }
-      if (prev.paused) prev.play().catch(function(){});
-      else prev.pause();
+      if (!prev.paused){ prev.pause(); return; }
+      // Preview is just the video playing — no encoding. Only one
+      // preview at a time so several videos never decode together.
+      items.forEach(function(x){ if (x !== m) stopPreview(x); });
+      if (!prev.getAttribute("src")) prev.src = prev.getAttribute("data-src");
+      prev.play().catch(function(){});
     });
     updateCard(m);
   });
 }
 
 function isCurrent(m){ return items[m.pos] === m; }
+function stopPreview(m){
+  if (!isCurrent(m)) return;
+  var v = $("prev-" + m.pos);
+  if (!v || !v.getAttribute("src")) return;
+  v.pause();
+  v.removeAttribute("src");
+  try{ v.load(); }catch(e){} // stop buffering too, not just playback
+  var b = $("badge-" + m.pos);
+  if (b) b.classList.remove("hide");
+}
 function updateCard(m){
   if (!isCurrent(m)) return;
   var btn = $("save-" + m.pos), ghost = $("ghost-" + m.pos);
@@ -1044,12 +1054,12 @@ function updateCard(m){
   ghost.hidden = true;
   if (m.state === "queued"){
     btn.disabled = false;
-    btn.textContent = "排队中…点我先做这张";
+    btn.textContent = "排队中…点我先转换这张";
     ghost.hidden = false; ghost.textContent = "取消";
   } else if (m.state === "making"){
     btn.disabled = true;
-    btn.textContent = "制作 GIF 中…";
-    ghost.hidden = false; ghost.textContent = "取消制作";
+    btn.textContent = "转换中…";
+    ghost.hidden = false; ghost.textContent = "取消转换";
   } else if (m.state === "done"){
     btn.disabled = false;
     btn.textContent = (items.length > 1 ? "保存第 " + m.index + " 张" : "保存 GIF") +
@@ -1058,10 +1068,10 @@ function updateCard(m){
     ghost.textContent = openPreviewPos === m.pos ? "收起动图" : "查看动图";
   } else if (m.state === "failed"){
     btn.disabled = false;
-    btn.textContent = "重试制作 GIF";
-  } else { // idle / cancelled
+    btn.textContent = "重试保存 GIF";
+  } else { // idle / cancelled: tapping converts this one, then saves it
     btn.disabled = false;
-    btn.textContent = "制作这一张 GIF";
+    btn.textContent = items.length > 1 ? "保存第 " + m.index + " 张 GIF" : "保存 GIF";
   }
 }
 function renderProgress(m){
@@ -1091,8 +1101,9 @@ async function onPrimary(m){
     else if (how === "download") toast("第 " + m.index + " 张已下载，相册里没有就去「下载」里看");
     return;
   }
-  if (m.state === "queued"){ enqueue(m, true); toast("第 " + m.index + " 张排到最前面"); return; }
+  if (m.state === "queued"){ m.saveAfterMake = true; enqueue(m, true); toast("第 " + m.index + " 张排到最前面"); return; }
   if (m.state === "making") return;
+  m.saveAfterMake = true;
   enqueue(m, true);
 }
 function onGhost(m){
@@ -1133,7 +1144,7 @@ function enqueue(m, front){
   if (at >= 0) makeQueue.splice(at, 1);
   if (front) makeQueue.unshift(m); else makeQueue.push(m);
   m.state = "queued";
-  setStage(m, 1, "排队中，逐张制作…");
+  setStage(m, 1, "排队中，等前面那张转换完…");
   updateCard(m);
   runQueue();
 }
@@ -1142,7 +1153,8 @@ function cancelItem(m){
     var at = makeQueue.indexOf(m);
     if (at >= 0) makeQueue.splice(at, 1);
     m.state = "cancelled";
-    setStage(m, 0, "已取消，点按钮可重新制作");
+    m.saveAfterMake = false;
+    setStage(m, 0, "已取消，点「保存 GIF」可重新转换");
     updateCard(m);
     refreshOverallStatus();
   } else if (m.state === "making"){
@@ -1155,6 +1167,7 @@ function cancelItem(m){
 function cancelAll(){
   makeQueue = [];
   items.forEach(function(m){
+    m.saveAfterMake = false;
     if (m.state === "making" || m.state === "queued"){
       m.cancel = true;
       if (m.abortCtrl) m.abortCtrl.abort();
@@ -1182,11 +1195,15 @@ function refreshOverallStatus(){
   if (!items.length || parsing) return;
   if (items.some(function(m){ return m.state === "making" || m.state === "queued"; })) return;
   var done = items.filter(function(m){ return m.state === "done"; }).length;
-  if (!done && items.every(function(m){ return m.state === "idle"; })) return;
-  setStatus(done === items.length
-    ? "GIF 都做好了，逐张点「保存 GIF」"
-    : "做好 " + done + " / " + items.length + " 张，没做好的点按钮重试",
-    done ? "ok" : "err");
+  var failed = items.filter(function(m){ return m.state === "failed"; }).length;
+  if (!done && !failed) return; // previews only, nothing tapped yet
+  if (done === items.length){
+    setStatus("全部转换好了，逐张点「保存」存到手机", "ok");
+  } else if (failed){
+    setStatus("已转换 " + done + " / " + items.length + " 张，失败的点「重试保存 GIF」，其余点「保存 GIF」才转换", done ? "ok" : "err");
+  } else {
+    setStatus("已转换 " + done + " / " + items.length + " 张，其余点「保存 GIF」才转换", "ok");
+  }
 }
 
 /* ---------- MP4 download (resumable) ----------
@@ -1472,6 +1489,7 @@ async function captureEncode(m, mp4, tier){
 }
 
 async function makeInner(m){
+  stopPreview(m); // free the decoder + bandwidth for the conversion
   m.state = "making";
   m.cancel = false;
   m.startedAt = Date.now();
@@ -1494,9 +1512,8 @@ async function makeInner(m){
     var mp4 = await downloadMp4(m);
     if (m.cancel) throw cancelledError();
     if (!mp4.size) throw new Error("empty download");
-    var tiers = items.length > 1
-      ? [{maxW: 320, fps: 8}, {maxW: 256, fps: 6}]
-      : [{maxW: 360, fps: 10}, {maxW: 256, fps: 6}];
+    // Only the tapped card converts, so it always gets full quality.
+    var tiers = [{maxW: 360, fps: 10}, {maxW: 256, fps: 6}];
     var blob = null, lastErr = null;
     for (var t = 0; t < tiers.length && !blob; t++){
       try{
@@ -1511,25 +1528,35 @@ async function makeInner(m){
     m.gifBlob = blob;
     m.state = "done";
     var secs = Math.max(1, Math.round((Date.now() - m.startedAt) / 1000));
-    setStage(m, 100, "做好了 · " + fmtSize(blob.size) + " · " + m.outW + "×" + m.outH +
-      " · 用时 " + secs + " 秒，点下面保存");
+    setStage(m, 100, "转换好了 · " + fmtSize(blob.size) + " · " + m.outW + "×" + m.outH +
+      " · 用时 " + secs + " 秒");
+    updateCard(m);
+    if (m.saveAfterMake && isCurrent(m)){
+      // The tap was 保存 GIF, so save right away; if the share sheet is
+      // dismissed, the button below still saves the finished GIF.
+      var how = await saveBlob(m.gifBlob, m.gifName);
+      if (how === "share") toast("第 " + m.index + " 张已保存");
+      else if (how === "download") toast("第 " + m.index + " 张已下载，相册里没有就去「下载」里看");
+      else setStage(m, 100, "转换好了 · " + fmtSize(blob.size) + "，点下面「保存」存到手机");
+    }
   }catch(e){
     if (m.cancel || (e && e.cancelled)){
       m.state = "cancelled";
       setStage(m, 0, m.stuck
-        ? "这张卡住了已自动停下，点按钮重试（已下载的部分不用重下）"
-        : "已取消，点按钮可重新制作");
+        ? "这张卡住了已自动停下，点「保存 GIF」重试（已下载的部分不用重下）"
+        : "已取消，点「保存 GIF」可重新转换");
       m.stuck = false;
     } else {
       m.state = "failed";
       var held = m.dl && m.dl.received && !m.mp4Blob
         ? "已下载 " + fmtSize(m.dl.received) + (m.dl.total ? " / " + fmtSize(m.dl.total) : "") + "，重试会从断点接着下"
-        : "点按钮重试";
-      setStage(m, 0, "这张还没做成。" + held);
+        : "点「重试保存 GIF」再试";
+      setStage(m, 0, "这张还没转换成功。" + held);
     }
   } finally {
     clearInterval(watchdog);
     m.cancel = false;
+    m.saveAfterMake = false;
     updateCard(m);
   }
 }
