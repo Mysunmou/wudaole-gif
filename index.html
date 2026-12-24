@@ -272,7 +272,7 @@
       </button>
     </div>
 
-    <p class="notes">一帖多张 GIF 会逐张列出，逐张保存。<br>转换在你的设备上完成，不经过任何服务器。</p>
+    <p class="notes">一帖多张 GIF 会逐张列出、逐张制作保存，慢网会自动断点续传重试。<br>转换在你的设备上完成，不经过任何服务器。</p>
     <div class="status" id="status" role="status" aria-live="polite"></div>
   </div>
 
@@ -451,17 +451,16 @@ function normalizeFxMedia(tweet){
     }).map(function(f){ return {url: f.url, bitrate: f.bitrate || 0}; });
     if (!formats.length) formats = [{url: m.url, bitrate: 0}];
     formats.sort(function(a, b){ return a.bitrate - b.bitrate; });
-    // GIF output is capped at 480px wide, so the highest-bitrate variant
-    // only makes the phone download (and fail) more. Take the smallest
-    // variant that is still >= 700 kbps, else the best available.
-    var pick = formats[formats.length - 1];
-    for (var fi = 0; fi < formats.length; fi++){
-      if (formats[fi].bitrate >= 700000){ pick = formats[fi]; break; }
-    }
+    // Slow-network first: GIF output is small (<=360px, 8-10fps), so the
+    // LOWEST-bitrate variant is plenty. The old ">=700kbps" pick made a
+    // 5-GIF post download several MB per item at <1KB/s and every item
+    // failed. Keep every variant so a dead URL can fall through.
+    var pick = formats[0];
     var dur = Number(m.duration) || 0;
     if (dur > 600) dur = dur / 1000; // some sources report milliseconds
     return {
       type: m.type || "video", url: pick.url,
+      urls: formats.map(function(f){ return f.url; }),
       thumbnail: m.thumbnail_url || m.thumbnailUrl || "",
       width: Number(m.width) || 0, height: Number(m.height) || 0, duration: dur
     };
@@ -478,15 +477,15 @@ function fromFx(tweet, id){
   };
 }
 function fetchTweetOnce(id){
-  var fx2 = fetchJson("https://api.fxtwitter.com/2/status/" + id, 10000).then(function(d){
+  var fx2 = fetchJson("https://api.fxtwitter.com/2/status/" + id, 25000).then(function(d){
     return fromFx(d && (d.status || d.tweet), id);
   });
-  var vx = fetchJson("https://api.vxtwitter.com/Twitter/status/" + id, 10000).then(function(v){
+  var vx = fetchJson("https://api.vxtwitter.com/Twitter/status/" + id, 25000).then(function(v){
     var media = (v.media_extended || []).filter(function(m){
       return m.type === "gif" || m.type === "video";
     }).map(function(m){
       return {
-        type: m.type, url: m.url, thumbnail: m.thumbnail_url || "",
+        type: m.type, url: m.url, urls: [m.url], thumbnail: m.thumbnail_url || "",
         width: m.size ? Number(m.size.width) || 0 : 0, height: m.size ? Number(m.size.height) || 0 : 0,
         duration: m.duration_millis ? Number(m.duration_millis) / 1000 : 0
       };
@@ -496,7 +495,7 @@ function fetchTweetOnce(id){
       avatar: v.user_profile_image_url || "", text: v.text || "", media: media
     };
   });
-  var fx1 = fetchJson("https://api.fxtwitter.com/status/" + id, 10000).then(function(d){
+  var fx1 = fetchJson("https://api.fxtwitter.com/status/" + id, 25000).then(function(d){
     if (!d || d.code !== 200) throw new Error("fx " + (d && d.code));
     return fromFx(d.tweet, id);
   });
@@ -541,11 +540,11 @@ async function parseLink(raw){
     lastParsedId = id;
     items = tweet.media.map(function(m, i){
       return {
-        type: m.type, url: m.url, thumbnail: m.thumbnail || "",
+        type: m.type, url: m.url, urls: m.urls || [m.url], thumbnail: m.thumbnail || "",
         width: m.width, height: m.height,
         duration: m.duration, index: i + 1, tweetId: id,
         gifBlob: null, gifName: "wudaola-" + id + "-" + (i + 1) + ".gif",
-        making: false, failed: false
+        making: false, failed: false, mp4Blob: null, dl: null, makePromise: null
       };
     });
     renderResults(tweet);
@@ -603,9 +602,9 @@ function renderResults(tweet){
     card.innerHTML =
       '<div class="prev">' +
         (m.thumbnail ? '<img class="poster" src="' + escapeHtml(m.thumbnail) + '" alt="">' : "") +
-        '<video id="prev-' + i + '" src="' + escapeHtml(m.url) + '"' +
+        '<video id="prev-' + i + '" data-src="' + escapeHtml(m.url) + '"' +
         (m.thumbnail ? ' poster="' + escapeHtml(m.thumbnail) + '"' : "") +
-        ' autoplay loop muted playsinline preload="auto" title="点一下暂停/播放"></video></div>' +
+        ' loop muted playsinline preload="none" title="点一下播放预览"></video></div>' +
       '<div class="mbody">' +
         '<div class="mtags">' + tags + "</div>" +
         '<div class="progress" id="prog-' + i + '"><div class="bar" id="bar-' + i + '"></div></div>' +
@@ -617,6 +616,9 @@ function renderResults(tweet){
     card.querySelector("#save-" + i).addEventListener("click", function(){ onSave(i); });
     var prev = card.querySelector("#prev-" + i);
     prev.addEventListener("click", function(){
+      // Preview loads only on tap: autoplaying previews of every item
+      // starved the GIF download itself on slow connections.
+      if (!prev.getAttribute("src")) prev.src = prev.getAttribute("data-src");
       if (prev.paused) prev.play().catch(function(){});
       else prev.pause();
     });
@@ -671,43 +673,87 @@ function waitEvent(el, name, ms){
 }
 function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
 
-// Download the MP4 with progress. Aborts only if no data arrives for
-// 25s (stall), not on a fixed total deadline — slow networks still finish.
-async function downloadMp4(url, onProgress){
-  var ctrl = ("AbortController" in window) ? new AbortController() : null;
-  var stallTimer = null;
-  function armStall(){
-    clearTimeout(stallTimer);
-    stallTimer = setTimeout(function(){ if (ctrl) ctrl.abort(); }, 25000);
-  }
-  armStall();
-  try{
-    var resp = await fetch(url, ctrl ? {signal: ctrl.signal} : undefined);
-    if (!resp.ok) throw new Error("HTTP " + resp.status);
-    var total = Number(resp.headers.get("content-length")) || 0;
-    if (!resp.body || !resp.body.getReader){
-      var blob = await resp.blob();
-      onProgress(1, blob.size);
-      return blob;
-    }
-    var reader = resp.body.getReader();
-    var chunks = [], received = 0;
-    for (;;){
-      var part = await reader.read();
-      if (part.done) break;
+// Resumable MP4 download. State (chunks + bytes received) lives on the
+// item, so a stall / drop / retry resumes with a Range request instead
+// of starting over — verified against video.twimg.com (206 Partial
+// Content, CORS allows the origin; Content-Range is NOT exposed to JS,
+// so the total is derived from Content-Length + bytes already held).
+// No total deadline: only a 45s no-data stall aborts an attempt, then
+// it auto-retries with backoff up to 10 times. On a 0.77KB/s link a
+// 46KB GIF takes ~60s of steady trickle and now simply finishes.
+async function downloadMp4(m, onProgress){
+  if (m.mp4Blob) return m.mp4Blob;
+  if (!m.dl) m.dl = {chunks: [], received: 0, total: 0, urlIdx: 0};
+  var dl = m.dl, lastErr = null;
+  var startedAt = Date.now(), startBytes = dl.received;
+  for (var attempt = 0; attempt < 10; attempt++){
+    var url = m.urls[Math.min(dl.urlIdx, m.urls.length - 1)];
+    var ctrl = ("AbortController" in window) ? new AbortController() : null;
+    var stallTimer = null;
+    var armStall = function(){
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(function(){ if (ctrl) ctrl.abort(); }, 45000);
+    };
+    try{
       armStall();
-      chunks.push(part.value);
-      received += part.value.length;
-      onProgress(total ? received / total : 0, received);
+      var headers = {};
+      if (dl.received > 0) headers["Range"] = "bytes=" + dl.received + "-";
+      var resp = await fetch(url, {signal: ctrl ? ctrl.signal : undefined, headers: headers});
+      if (resp.status === 416 && dl.received > 0){
+        // Already hold every byte.
+        dl.total = dl.received;
+        break;
+      }
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      if (dl.received > 0 && resp.status === 200){
+        // Server ignored Range: restart cleanly rather than corrupt.
+        dl.chunks = []; dl.received = 0; startBytes = 0; startedAt = Date.now();
+      }
+      var len = Number(resp.headers.get("content-length")) || 0;
+      if (len) dl.total = dl.received + len;
+      if (!resp.body || !resp.body.getReader){
+        var blob = await resp.blob();
+        dl.chunks = [new Uint8Array(await blob.arrayBuffer())];
+        dl.received = blob.size; dl.total = blob.size;
+        onProgress(1, dl.received, dl.total, 0, attempt);
+        break;
+      }
+      var reader = resp.body.getReader();
+      for (;;){
+        var part = await reader.read();
+        if (part.done) break;
+        armStall();
+        dl.chunks.push(part.value);
+        dl.received += part.value.length;
+        var secs = Math.max(1, (Date.now() - startedAt) / 1000);
+        var speed = (dl.received - startBytes) / secs;
+        onProgress(dl.total ? dl.received / dl.total : 0, dl.received, dl.total, speed, attempt);
+      }
+      if (!dl.total || dl.received >= dl.total) break;
+      throw new Error("short read " + dl.received + "/" + dl.total);
+    }catch(e){
+      lastErr = e;
+      if (attempt === 9) break;
+      // A hard HTTP error on one variant: fall through to the next.
+      if (/^HTTP (403|404|410)/.test(String(e && e.message)) && dl.urlIdx < m.urls.length - 1){
+        dl.urlIdx++; dl.chunks = []; dl.received = 0; dl.total = 0;
+        startBytes = 0; startedAt = Date.now();
+      }
+      onProgress(dl.total ? dl.received / dl.total : 0, dl.received, dl.total, 0, attempt + 1);
+      await sleep(Math.min(8000, 1000 * Math.pow(2, attempt)));
+    } finally {
+      clearTimeout(stallTimer);
     }
-    return new Blob(chunks, {type: "video/mp4"});
-  } finally {
-    clearTimeout(stallTimer);
   }
+  if (!dl.received || (dl.total && dl.received < dl.total)){
+    throw lastErr || new Error("download incomplete");
+  }
+  m.mp4Blob = new Blob(dl.chunks, {type: "video/mp4"});
+  return m.mp4Blob;
 }
 
-async function captureFrames(video, m, i, gen){
-  if (video.readyState < 2) await waitEvent(video, "loadeddata", 45000);
+async function captureFrames(video, m, i, gen, opts){
+  if (video.readyState < 2) await waitEvent(video, "loadeddata", 90000);
   if (!video.videoWidth) throw new Error("video not loaded");
   // Wake the decoder: some Android WebViews hand back black frames from
   // a video that has never actually played.
@@ -715,12 +761,14 @@ async function captureFrames(video, m, i, gen){
   video.pause();
   var duration = isFinite(video.duration) && video.duration > 0 ? video.duration : (m.duration || 3);
   var segLen = Math.min(duration, 15);
-  var fps = segLen <= 6 ? 12 : (segLen <= 10 ? 10 : 8);
-  var w = Math.min(480, video.videoWidth);
+  // Small + light: 360px/10fps single, 320px/8fps when several GIFs
+  // queue up (opts from makeGif); a failed capture retries at 256/6.
+  var fps = (opts && opts.fps) || (segLen <= 10 ? 10 : 8);
+  var w = Math.min((opts && opts.maxW) || 360, video.videoWidth);
   if (w % 2) w--;
   var h = Math.max(2, Math.round(video.videoHeight * w / video.videoWidth));
   if (h % 2) h--;
-  var frameCount = Math.max(2, Math.min(144, Math.round(segLen * fps)));
+  var frameCount = Math.max(2, Math.min(100, Math.round(segLen * fps)));
   var canvas = document.createElement("canvas");
   canvas.width = w; canvas.height = h;
   var ctx = canvas.getContext("2d", {willReadFrequently: true});
@@ -729,7 +777,7 @@ async function captureFrames(video, m, i, gen){
     if (gen !== parseGen) throw new Error("superseded");
     var t = segLen * f / frameCount;
     video.currentTime = Math.min(t, Math.max(0, duration - 0.05));
-    await waitEvent(video, "seeked", 8000);
+    await waitEvent(video, "seeked", 20000);
     await new Promise(function(r){ requestAnimationFrame(r); });
     ctx.drawImage(video, 0, 0, w, h);
     var data = ctx.getImageData(0, 0, w, h).data;
@@ -742,7 +790,7 @@ async function captureFrames(video, m, i, gen){
         try{ await video.play(); await sleep(350); }catch(e){}
         video.pause();
         video.currentTime = 0;
-        await waitEvent(video, "seeked", 8000);
+        await waitEvent(video, "seeked", 20000);
         ctx.drawImage(video, 0, 0, w, h);
         data = ctx.getImageData(0, 0, w, h).data;
         sum = 0;
@@ -757,20 +805,47 @@ async function captureFrames(video, m, i, gen){
   return {frames: frames, w: w, h: h, delayCs: Math.round(100 / fps)};
 }
 
-async function makeGif(i, gen){
+// Strictly serial queue: one GIF at a time, even if the user taps
+// retry on several cards. Parallel downloads on a slow link made
+// every item time out together.
+var makeQueue = Promise.resolve();
+function makeGif(i, gen){
   var m = items[i];
-  if (!m || m.gifBlob || m.making) return;
+  if (!m || m.gifBlob) return Promise.resolve();
+  if (m.makePromise) return m.makePromise;
   if (gen === undefined) gen = parseGen;
+  var btn = $("save-" + i);
+  if (btn){ btn.disabled = true; btn.textContent = "排队制作中…"; }
+  setProgress(i, 1, "排队中，逐张制作（慢网也不怕）…");
+  m.makePromise = makeQueue.then(function(){ return makeGifInner(i, gen); });
+  makeQueue = m.makePromise.catch(function(){});
+  return m.makePromise;
+}
+
+async function makeGifInner(i, gen){
+  var m = items[i];
+  if (!m || m.gifBlob){ if (m) m.makePromise = null; return; }
   m.making = true; m.failed = false;
   var btn = $("save-" + i);
   if (btn){ btn.disabled = true; btn.textContent = "制作 GIF 中…"; }
-  setProgress(i, 1, "正在下载原图…");
   var conv = null, blobUrl = null;
   try{
+    var mp4 = await downloadMp4(m, function(frac, bytes, total, speed, retry){
+      if (gen !== parseGen) return;
+      var txt = "第 " + m.index + " 张下载中 " + fmtSize(bytes) +
+        (total ? " / " + fmtSize(total) + "（" + Math.round(frac * 100) + "%）" : "");
+      if (speed > 0) txt += " · " + (speed >= 1024 ? (speed / 1024).toFixed(1) + " KB/s" : Math.round(speed) + " B/s");
+      if (retry > 0) txt += " · 断点续传重试 " + retry;
+      setProgress(i, Math.max(1, Math.round(frac * 28)), txt);
+    });
+    if (gen !== parseGen) return;
+    if (!mp4.size) throw new Error("empty download");
+    // Capture tiers: normal, then a lighter pass if the phone chokes.
+    var tiers = items.length > 1
+      ? [{maxW: 320, fps: 8}, {maxW: 256, fps: 6}]
+      : [{maxW: 360, fps: 10}, {maxW: 256, fps: 6}];
     var captured = null, lastErr = null;
-    // Two attempts: download-then-convert; if the download itself is
-    // what fails, fall back to converting from a streaming video.
-    for (var attempt = 0; attempt < 2 && !captured; attempt++){
+    for (var t = 0; t < tiers.length && !captured; t++){
       try{
         conv = document.createElement("video");
         conv.className = "conv-video";
@@ -779,28 +854,16 @@ async function makeGif(i, gen){
         conv.setAttribute("playsinline", "");
         conv.preload = "auto";
         document.body.appendChild(conv);
-        if (attempt === 0){
-          var mp4 = await downloadMp4(m.url, function(frac, bytes){
-            if (gen !== parseGen) return;
-            setProgress(i, Math.max(1, Math.round(frac * 28)),
-              "正在下载原图 " + (frac ? Math.round(frac * 100) + "%" : fmtSize(bytes)) + "…");
-          });
-          if (gen !== parseGen) throw new Error("superseded");
-          if (!mp4.size) throw new Error("empty download");
-          blobUrl = URL.createObjectURL(mp4);
-          conv.src = blobUrl;
-        } else {
-          setProgress(i, 5, "下载没成功，改用在线转换…");
-          conv.crossOrigin = "anonymous"; // must be set before src
-          conv.src = m.url;
-        }
-        captured = await captureFrames(conv, m, i, gen);
+        blobUrl = URL.createObjectURL(mp4); // cached: no re-download
+        conv.src = blobUrl;
+        if (t > 0) setProgress(i, 30, "换小尺寸再试一次…");
+        captured = await captureFrames(conv, m, i, gen, tiers[t]);
       }catch(e){
         lastErr = e;
+        if (gen !== parseGen) throw e;
+      } finally {
         if (conv){ conv.removeAttribute("src"); conv.load(); conv.remove(); conv = null; }
         if (blobUrl){ URL.revokeObjectURL(blobUrl); blobUrl = null; }
-        if (gen !== parseGen) throw e;
-        if (attempt === 0) await sleep(800);
       }
     }
     if (!captured) throw lastErr || new Error("convert failed");
@@ -809,7 +872,7 @@ async function makeGif(i, gen){
     m.gifBlob = await encodeGif(captured.frames, captured.w, captured.h, captured.delayCs,
       function(frac){
         if (gen === parseGen) setProgress(i, 78 + Math.round(frac * 22), "编码 GIF 中…");
-      });
+      }, items.length > 1 ? 128 : 160);
     if (gen !== parseGen) return;
     var url = URL.createObjectURL(m.gifBlob);
     var out = $("out-" + i);
@@ -823,13 +886,15 @@ async function makeGif(i, gen){
   }catch(e){
     if (gen !== parseGen) return;
     m.failed = true;
-    setProgress(i, 0, "这张没做成（多半是网络太慢），检查网络后点按钮重试");
+    var held = m.dl && m.dl.received
+      ? "已下载 " + fmtSize(m.dl.received) + (m.dl.total ? " / " + fmtSize(m.dl.total) : "") + "，点重试会从断点接着下"
+      : "点按钮重试";
+    setProgress(i, 0, "这张还没做成（网络太慢）。" + held);
   }finally{
     if (conv){ conv.removeAttribute("src"); conv.load(); conv.remove(); }
-    if (blobUrl) setTimeout(function(){ URL.revokeObjectURL(blobUrl); }, 5000);
+    if (blobUrl) URL.revokeObjectURL(blobUrl);
     m.making = false;
-    // Button state is settled here, in one place, so it can never sit
-    // on 制作中 while the text says 失败 (or the other way round).
+    m.makePromise = null;
     if (gen === parseGen){
       var b = $("save-" + i);
       if (b){
@@ -914,7 +979,7 @@ function gifLzw(indices){
 }
 // Async and chunked per frame: encoding a whole GIF in one synchronous
 // run froze the page on phones, which looked exactly like a hang.
-async function encodeGif(frames, w, h, delayCs, onProgress){
+async function encodeGif(frames, w, h, delayCs, onProgress, maxColors){
   var samples = [];
   var totalPx = w * h;
   var step = Math.max(1, Math.floor(totalPx * frames.length / 24000));
@@ -927,7 +992,7 @@ async function encodeGif(frames, w, h, delayCs, onProgress){
       }
     }
   });
-  var palette = medianCutPalette(samples, 256);
+  var palette = medianCutPalette(samples, maxColors || 160);
   while (palette.length < 256) palette.push([0, 0, 0]);
   var cache = new Int16Array(32768).fill(-1);
   function nearest(r, g, b){
