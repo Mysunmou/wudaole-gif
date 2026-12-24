@@ -6,8 +6,6 @@
 <meta name="color-scheme" content="light" />
 <link rel="icon" href="data:," />
 <title>X GIF保存 · 悟道啦</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;700;800&display=swap" rel="stylesheet">
 <style>
   :root{
     --bg:#e9f5fe; --dot:#b9dbf5; --card:#ffffff; --ink:#1b1b3a; --muted:#6b6b85;
@@ -71,7 +69,7 @@
   .shoplink:hover{background:var(--lime);transform:translateY(-2px);box-shadow:0 4px 0 var(--shadow)}
   .shoplink:hover .arr{transform:translate(2px,-2px)}
   .shoplink:active{transform:translateY(2px);box-shadow:0 0 0 var(--shadow)}
-  .clock{font-family:"Baloo 2",monospace;font-size:12.5px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+  .clock{font-family:ui-monospace,monospace;font-size:12.5px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
   .iconbtn{
     width:40px;height:40px;border-radius:50%;border:2px solid var(--line);background:var(--card);
     box-shadow:0 2px 0 var(--shadow);display:inline-flex;align-items:center;justify-content:center;font-size:17px;padding:0;
@@ -81,7 +79,7 @@
   /* ---------- hero / input ---------- */
   .hero{text-align:center;padding:34px 0 6px}
   @keyframes riseIn{from{opacity:0;transform:translate3d(0,22px,0) scale(.985)}to{opacity:1;transform:translate3d(0,0,0) scale(1)}}
-  .logo{font-family:"Baloo 2","PingFang SC",sans-serif;font-size:clamp(40px,9vw,56px);font-weight:800;letter-spacing:.5px;line-height:1;margin:0;animation:riseIn .85s cubic-bezier(.22,1.25,.36,1) both}
+  .logo{font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;font-size:clamp(40px,9vw,56px);font-weight:800;letter-spacing:.5px;line-height:1;margin:0;animation:riseIn .85s cubic-bezier(.22,1.25,.36,1) both}
   .logo .g{
     color:var(--lime-dark);
     background:linear-gradient(100deg,var(--lime-dark) 20%,#c4f56a 42%,var(--lime-dark) 64%);
@@ -176,6 +174,8 @@
   .btn.primary:hover{background:#baf04e}
   .btn.grow{flex:1;width:100%}
   .btn[disabled]{opacity:.6;cursor:wait;transform:none}
+  .btnrow{display:flex;gap:10px}
+  .btn.ghost{flex:0 0 auto;padding:0 15px;background:var(--card);color:var(--muted);font-size:14px}
   .progress{height:14px;border:2px solid var(--line);border-radius:999px;background:var(--card);overflow:hidden;display:none}
   .progress.show{display:block}
   .progress .bar{height:100%;width:0;background:repeating-linear-gradient(45deg,var(--lime) 0 12px,var(--lime-dark) 12px 24px);transition:width .25s ease}
@@ -272,7 +272,7 @@
       </button>
     </div>
 
-    <p class="notes">一帖多张 GIF 会逐张列出、逐张制作保存，慢网会自动断点续传重试。<br>转换在你的设备上完成，不经过任何服务器。</p>
+    <p class="notes">一帖多张 GIF 会逐张制作、逐张保存，慢网会自动断点续传。制作中可随时取消，不会卡住页面。<br>转换在你的设备上完成，不经过任何服务器。</p>
     <div class="status" id="status" role="status" aria-live="polite"></div>
   </div>
 
@@ -291,7 +291,7 @@
         <li>回到这里点「粘贴」，或把链接粘进输入框，自动解析。</li>
         <li>等每张 GIF 制作好，点「保存 GIF」；多张就逐张存。</li>
       </ol>
-      <p>解析不到？帖子可能是私密、已删除，或没有 GIF。手机上保存会弹出分享面板，选「保存到相册/文件」；也可以长按做好的 GIF 图片保存。视频帖子会转前 15 秒。</p>
+      <p>解析不到？帖子可能是私密、已删除，或没有 GIF。手机上保存会弹出分享面板，选「保存到相册/文件」；也可以长按做好的 GIF 图片保存。视频帖子会转前 10 秒。</p>
       <p>隐私：X 链接会发给 FxTwitter / VxTwitter 解析媒体地址，GIF 转换只在你的浏览器里完成。</p>
     </div>
   </details>
@@ -311,14 +311,415 @@
 </main>
 
 <div class="toast" id="toast"></div>
+<script type="text/plain" id="gifWorkerSrc">
+/*ENCODER-CORE-START*/
+// Streaming GIF encoder: frames are fed one at a time and each frame is
+// quantized with its own 128-color local palette, so memory stays at
+// one frame + the output bytes no matter how many frames the GIF has.
+// This exact code runs in a Web Worker (normal path) and, if Workers are
+// blocked, on the main thread sliced per frame (fallback). It must not
+// reference window/document.
+function createGifEncoder(w, h, delayCs){
+  var MAX_COLORS = 128;
+  var chunks = [], totalLen = 0, framesDone = 0;
+  var cache = new Int16Array(32768);
+  function push(u8){ chunks.push(u8); totalLen += u8.length; }
+  // Header + Netscape loop, no global color table (each frame has its own).
+  var head = new Uint8Array(19 + 19);
+  var hp = 0;
+  function hstr(s){ for (var i = 0; i < s.length; i++) head[hp++] = s.charCodeAt(i); }
+  function h16(v){ head[hp++] = v & 255; head[hp++] = (v >> 8) & 255; }
+  hstr("GIF89a"); h16(w); h16(h);
+  head[hp++] = 0x70; head[hp++] = 0; head[hp++] = 0;
+  head[hp++] = 0x21; head[hp++] = 0xFF; head[hp++] = 11; hstr("NETSCAPE2.0");
+  head[hp++] = 3; head[hp++] = 1; head[hp++] = 0; head[hp++] = 0; head[hp++] = 0;
+  push(head.subarray(0, hp));
+
+  // Median-cut over sampled pixels. Box bounds are cached and only the
+  // two children of a split are rescanned (the old version rescanned
+  // every box on every split, synchronously, on the main thread).
+  function makeBox(px){
+    var mnr = 255, mng = 255, mnb = 255, mxr = 0, mxg = 0, mxb = 0;
+    for (var i = 0; i < px.length; i += 3){
+      var r = px[i], g = px[i + 1], b = px[i + 2];
+      if (r < mnr) mnr = r; if (r > mxr) mxr = r;
+      if (g < mng) mng = g; if (g > mxg) mxg = g;
+      if (b < mnb) mnb = b; if (b > mxb) mxb = b;
+    }
+    var dr = mxr - mnr, dg = mxg - mng, db = mxb - mnb;
+    var ch = 0, range = dr;
+    if (dg > range){ ch = 1; range = dg; }
+    if (db > range){ ch = 2; range = db; }
+    return {px: px, ch: ch, range: range};
+  }
+  function paletteFor(data, totalPx){
+    // Sample ~5000 pixels spread over the frame.
+    var step = Math.max(1, Math.floor(totalPx / 5000));
+    var n = Math.ceil(totalPx / step);
+    var px = new Uint8Array(n * 3), p = 0;
+    for (var i = 0; i < totalPx; i += step){
+      var o = i * 4;
+      px[p++] = data[o]; px[p++] = data[o + 1]; px[p++] = data[o + 2];
+    }
+    var boxes = [makeBox(px.subarray(0, p))];
+    while (boxes.length < MAX_COLORS){
+      var bi = -1, best = 0;
+      for (var i2 = 0; i2 < boxes.length; i2++){
+        if (boxes[i2].px.length >= 6 && boxes[i2].range > best){
+          best = boxes[i2].range; bi = i2;
+        }
+      }
+      if (bi < 0) break;
+      var box = boxes.splice(bi, 1)[0];
+      var src = box.px, count = src.length / 3, ch = box.ch;
+      // Counting sort by the split channel (256 buckets, no comparator).
+      var hist = new Uint32Array(256);
+      for (var j = 0; j < src.length; j += 3) hist[src[j + ch]]++;
+      var acc = 0, pos = new Uint32Array(256);
+      for (var v = 0; v < 256; v++){ pos[v] = acc; acc += hist[v]; }
+      var sorted = new Uint8Array(src.length);
+      for (var k = 0; k < src.length; k += 3){
+        var d = pos[src[k + ch]]++ * 3;
+        sorted[d] = src[k]; sorted[d + 1] = src[k + 1]; sorted[d + 2] = src[k + 2];
+      }
+      var mid = Math.floor(count / 2) * 3;
+      boxes.push(makeBox(sorted.subarray(0, mid)));
+      boxes.push(makeBox(sorted.subarray(mid)));
+    }
+    var pal = new Uint8Array(MAX_COLORS * 3);
+    for (var b2 = 0; b2 < boxes.length; b2++){
+      var bp = boxes[b2].px, r2 = 0, g2 = 0, bl2 = 0;
+      for (var q = 0; q < bp.length; q += 3){ r2 += bp[q]; g2 += bp[q + 1]; bl2 += bp[q + 2]; }
+      var cnt = bp.length / 3;
+      pal[b2 * 3] = Math.round(r2 / cnt);
+      pal[b2 * 3 + 1] = Math.round(g2 / cnt);
+      pal[b2 * 3 + 2] = Math.round(bl2 / cnt);
+    }
+    return {pal: pal, count: boxes.length};
+  }
+
+  // LZW with an open-addressing hash table (typed arrays) instead of a
+  // Map of up to 4096 entries rebuilt per frame.
+  var HT_SIZE = 16384, HT_MASK = HT_SIZE - 1;
+  var htKey = new Int32Array(HT_SIZE), htVal = new Int32Array(HT_SIZE);
+  function lzw(indices){
+    var minCode = 7, clear = 128, eoi = 129;
+    var out = new Uint8Array(indices.length + (indices.length >> 3) + 64);
+    var op = 0, cur = 0, curBits = 0;
+    var nextCode, codeSize;
+    function emit(code){
+      cur |= code << curBits; curBits += codeSize;
+      while (curBits >= 8){ out[op++] = cur & 255; cur >>= 8; curBits -= 8; }
+    }
+    function reset(){ htKey.fill(0); nextCode = 130; codeSize = minCode + 1; }
+    reset(); emit(clear);
+    var prefix = indices[0];
+    for (var i = 1; i < indices.length; i++){
+      var k = indices[i];
+      var key = ((prefix << 8) | k) + 1;
+      var slot = (key * 2654435761 >>> 18) & HT_MASK;
+      var found = -1;
+      while (true){
+        var hk = htKey[slot];
+        if (hk === 0) break;
+        if (hk === key){ found = htVal[slot]; break; }
+        slot = (slot + 1) & HT_MASK;
+      }
+      if (found >= 0){
+        prefix = found;
+      } else {
+        emit(prefix);
+        if (nextCode < 4096){
+          htKey[slot] = key; htVal[slot] = nextCode++;
+          if (nextCode - 1 >= (1 << codeSize) && codeSize < 12) codeSize++;
+        } else {
+          emit(clear); reset();
+        }
+        prefix = k;
+      }
+    }
+    emit(prefix); emit(eoi);
+    if (curBits > 0) out[op++] = cur & 255;
+    return out.subarray(0, op);
+  }
+
+  function addFrame(data){
+    var totalPx = w * h;
+    var got = paletteFor(data, totalPx);
+    var pal = got.pal, palCount = got.count;
+    cache.fill(-1);
+    var indices = new Uint8Array(totalPx);
+    for (var i = 0; i < totalPx; i++){
+      var o = i * 4, r = data[o], g = data[o + 1], b = data[o + 2];
+      var key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+      var hit = cache[key];
+      if (hit >= 0){ indices[i] = hit; continue; }
+      var best = 0, bestD = Infinity;
+      for (var c = 0; c < palCount; c++){
+        var dr = r - pal[c * 3], dg = g - pal[c * 3 + 1], db = b - pal[c * 3 + 2];
+        var d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
+        if (d < bestD){ bestD = d; best = c; if (d === 0) break; }
+      }
+      cache[key] = best;
+      indices[i] = best;
+    }
+    var compressed = lzw(indices);
+    // GCE + image descriptor + local color table (128) + sub-blocks.
+    var frame = new Uint8Array(8 + 10 + MAX_COLORS * 3 + 1 + compressed.length +
+      Math.ceil(compressed.length / 255) + 1);
+    var fp = 0;
+    frame[fp++] = 0x21; frame[fp++] = 0xF9; frame[fp++] = 4; frame[fp++] = 0;
+    frame[fp++] = delayCs & 255; frame[fp++] = (delayCs >> 8) & 255;
+    frame[fp++] = 0; frame[fp++] = 0;
+    frame[fp++] = 0x2C;
+    frame[fp++] = 0; frame[fp++] = 0; frame[fp++] = 0; frame[fp++] = 0;
+    frame[fp++] = w & 255; frame[fp++] = (w >> 8) & 255;
+    frame[fp++] = h & 255; frame[fp++] = (h >> 8) & 255;
+    frame[fp++] = 0x86; // local color table, 128 entries
+    frame.set(pal, fp); fp += MAX_COLORS * 3;
+    frame[fp++] = 7; // LZW minimum code size
+    for (var j = 0; j < compressed.length; j += 255){
+      var len = Math.min(255, compressed.length - j);
+      frame[fp++] = len;
+      frame.set(compressed.subarray(j, j + len), fp); fp += len;
+    }
+    frame[fp++] = 0;
+    push(frame.subarray(0, fp));
+    framesDone++;
+    return framesDone;
+  }
+  function finish(){
+    push(new Uint8Array([0x3B]));
+    var out = new Uint8Array(totalLen), p = 0;
+    for (var i = 0; i < chunks.length; i++){ out.set(chunks[i], p); p += chunks[i].length; }
+    chunks = [];
+    return out;
+  }
+  return {addFrame: addFrame, finish: finish,
+    get framesDone(){ return framesDone; }};
+}
+/*ENCODER-CORE-END*/
+
+var __enc = null;
+self.onmessage = function(e){
+  var d = e.data || {};
+  try{
+    if (d.type === "init"){
+      __enc = createGifEncoder(d.w, d.h, d.delayCs);
+      self.postMessage({type: "ready"});
+    } else if (d.type === "frame"){
+      var n = __enc.addFrame(new Uint8ClampedArray(d.buf));
+      self.postMessage({type: "frame", done: n});
+    } else if (d.type === "finish"){
+      var out = __enc.finish();
+      self.postMessage({type: "done", buf: out.buffer}, [out.buffer]);
+    }
+  }catch(err){
+    self.postMessage({type: "error", message: String((err && err.message) || err)});
+  }
+};
+</script>
 <script>
+/*ENCODER-CORE-START*/
+// Streaming GIF encoder: frames are fed one at a time and each frame is
+// quantized with its own 128-color local palette, so memory stays at
+// one frame + the output bytes no matter how many frames the GIF has.
+// This exact code runs in a Web Worker (normal path) and, if Workers are
+// blocked, on the main thread sliced per frame (fallback). It must not
+// reference window/document.
+function createGifEncoder(w, h, delayCs){
+  var MAX_COLORS = 128;
+  var chunks = [], totalLen = 0, framesDone = 0;
+  var cache = new Int16Array(32768);
+  function push(u8){ chunks.push(u8); totalLen += u8.length; }
+  // Header + Netscape loop, no global color table (each frame has its own).
+  var head = new Uint8Array(19 + 19);
+  var hp = 0;
+  function hstr(s){ for (var i = 0; i < s.length; i++) head[hp++] = s.charCodeAt(i); }
+  function h16(v){ head[hp++] = v & 255; head[hp++] = (v >> 8) & 255; }
+  hstr("GIF89a"); h16(w); h16(h);
+  head[hp++] = 0x70; head[hp++] = 0; head[hp++] = 0;
+  head[hp++] = 0x21; head[hp++] = 0xFF; head[hp++] = 11; hstr("NETSCAPE2.0");
+  head[hp++] = 3; head[hp++] = 1; head[hp++] = 0; head[hp++] = 0; head[hp++] = 0;
+  push(head.subarray(0, hp));
+
+  // Median-cut over sampled pixels. Box bounds are cached and only the
+  // two children of a split are rescanned (the old version rescanned
+  // every box on every split, synchronously, on the main thread).
+  function makeBox(px){
+    var mnr = 255, mng = 255, mnb = 255, mxr = 0, mxg = 0, mxb = 0;
+    for (var i = 0; i < px.length; i += 3){
+      var r = px[i], g = px[i + 1], b = px[i + 2];
+      if (r < mnr) mnr = r; if (r > mxr) mxr = r;
+      if (g < mng) mng = g; if (g > mxg) mxg = g;
+      if (b < mnb) mnb = b; if (b > mxb) mxb = b;
+    }
+    var dr = mxr - mnr, dg = mxg - mng, db = mxb - mnb;
+    var ch = 0, range = dr;
+    if (dg > range){ ch = 1; range = dg; }
+    if (db > range){ ch = 2; range = db; }
+    return {px: px, ch: ch, range: range};
+  }
+  function paletteFor(data, totalPx){
+    // Sample ~5000 pixels spread over the frame.
+    var step = Math.max(1, Math.floor(totalPx / 5000));
+    var n = Math.ceil(totalPx / step);
+    var px = new Uint8Array(n * 3), p = 0;
+    for (var i = 0; i < totalPx; i += step){
+      var o = i * 4;
+      px[p++] = data[o]; px[p++] = data[o + 1]; px[p++] = data[o + 2];
+    }
+    var boxes = [makeBox(px.subarray(0, p))];
+    while (boxes.length < MAX_COLORS){
+      var bi = -1, best = 0;
+      for (var i2 = 0; i2 < boxes.length; i2++){
+        if (boxes[i2].px.length >= 6 && boxes[i2].range > best){
+          best = boxes[i2].range; bi = i2;
+        }
+      }
+      if (bi < 0) break;
+      var box = boxes.splice(bi, 1)[0];
+      var src = box.px, count = src.length / 3, ch = box.ch;
+      // Counting sort by the split channel (256 buckets, no comparator).
+      var hist = new Uint32Array(256);
+      for (var j = 0; j < src.length; j += 3) hist[src[j + ch]]++;
+      var acc = 0, pos = new Uint32Array(256);
+      for (var v = 0; v < 256; v++){ pos[v] = acc; acc += hist[v]; }
+      var sorted = new Uint8Array(src.length);
+      for (var k = 0; k < src.length; k += 3){
+        var d = pos[src[k + ch]]++ * 3;
+        sorted[d] = src[k]; sorted[d + 1] = src[k + 1]; sorted[d + 2] = src[k + 2];
+      }
+      var mid = Math.floor(count / 2) * 3;
+      boxes.push(makeBox(sorted.subarray(0, mid)));
+      boxes.push(makeBox(sorted.subarray(mid)));
+    }
+    var pal = new Uint8Array(MAX_COLORS * 3);
+    for (var b2 = 0; b2 < boxes.length; b2++){
+      var bp = boxes[b2].px, r2 = 0, g2 = 0, bl2 = 0;
+      for (var q = 0; q < bp.length; q += 3){ r2 += bp[q]; g2 += bp[q + 1]; bl2 += bp[q + 2]; }
+      var cnt = bp.length / 3;
+      pal[b2 * 3] = Math.round(r2 / cnt);
+      pal[b2 * 3 + 1] = Math.round(g2 / cnt);
+      pal[b2 * 3 + 2] = Math.round(bl2 / cnt);
+    }
+    return {pal: pal, count: boxes.length};
+  }
+
+  // LZW with an open-addressing hash table (typed arrays) instead of a
+  // Map of up to 4096 entries rebuilt per frame.
+  var HT_SIZE = 16384, HT_MASK = HT_SIZE - 1;
+  var htKey = new Int32Array(HT_SIZE), htVal = new Int32Array(HT_SIZE);
+  function lzw(indices){
+    var minCode = 7, clear = 128, eoi = 129;
+    var out = new Uint8Array(indices.length + (indices.length >> 3) + 64);
+    var op = 0, cur = 0, curBits = 0;
+    var nextCode, codeSize;
+    function emit(code){
+      cur |= code << curBits; curBits += codeSize;
+      while (curBits >= 8){ out[op++] = cur & 255; cur >>= 8; curBits -= 8; }
+    }
+    function reset(){ htKey.fill(0); nextCode = 130; codeSize = minCode + 1; }
+    reset(); emit(clear);
+    var prefix = indices[0];
+    for (var i = 1; i < indices.length; i++){
+      var k = indices[i];
+      var key = ((prefix << 8) | k) + 1;
+      var slot = (key * 2654435761 >>> 18) & HT_MASK;
+      var found = -1;
+      while (true){
+        var hk = htKey[slot];
+        if (hk === 0) break;
+        if (hk === key){ found = htVal[slot]; break; }
+        slot = (slot + 1) & HT_MASK;
+      }
+      if (found >= 0){
+        prefix = found;
+      } else {
+        emit(prefix);
+        if (nextCode < 4096){
+          htKey[slot] = key; htVal[slot] = nextCode++;
+          if (nextCode - 1 >= (1 << codeSize) && codeSize < 12) codeSize++;
+        } else {
+          emit(clear); reset();
+        }
+        prefix = k;
+      }
+    }
+    emit(prefix); emit(eoi);
+    if (curBits > 0) out[op++] = cur & 255;
+    return out.subarray(0, op);
+  }
+
+  function addFrame(data){
+    var totalPx = w * h;
+    var got = paletteFor(data, totalPx);
+    var pal = got.pal, palCount = got.count;
+    cache.fill(-1);
+    var indices = new Uint8Array(totalPx);
+    for (var i = 0; i < totalPx; i++){
+      var o = i * 4, r = data[o], g = data[o + 1], b = data[o + 2];
+      var key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+      var hit = cache[key];
+      if (hit >= 0){ indices[i] = hit; continue; }
+      var best = 0, bestD = Infinity;
+      for (var c = 0; c < palCount; c++){
+        var dr = r - pal[c * 3], dg = g - pal[c * 3 + 1], db = b - pal[c * 3 + 2];
+        var d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
+        if (d < bestD){ bestD = d; best = c; if (d === 0) break; }
+      }
+      cache[key] = best;
+      indices[i] = best;
+    }
+    var compressed = lzw(indices);
+    // GCE + image descriptor + local color table (128) + sub-blocks.
+    var frame = new Uint8Array(8 + 10 + MAX_COLORS * 3 + 1 + compressed.length +
+      Math.ceil(compressed.length / 255) + 1);
+    var fp = 0;
+    frame[fp++] = 0x21; frame[fp++] = 0xF9; frame[fp++] = 4; frame[fp++] = 0;
+    frame[fp++] = delayCs & 255; frame[fp++] = (delayCs >> 8) & 255;
+    frame[fp++] = 0; frame[fp++] = 0;
+    frame[fp++] = 0x2C;
+    frame[fp++] = 0; frame[fp++] = 0; frame[fp++] = 0; frame[fp++] = 0;
+    frame[fp++] = w & 255; frame[fp++] = (w >> 8) & 255;
+    frame[fp++] = h & 255; frame[fp++] = (h >> 8) & 255;
+    frame[fp++] = 0x86; // local color table, 128 entries
+    frame.set(pal, fp); fp += MAX_COLORS * 3;
+    frame[fp++] = 7; // LZW minimum code size
+    for (var j = 0; j < compressed.length; j += 255){
+      var len = Math.min(255, compressed.length - j);
+      frame[fp++] = len;
+      frame.set(compressed.subarray(j, j + len), fp); fp += len;
+    }
+    frame[fp++] = 0;
+    push(frame.subarray(0, fp));
+    framesDone++;
+    return framesDone;
+  }
+  function finish(){
+    push(new Uint8Array([0x3B]));
+    var out = new Uint8Array(totalLen), p = 0;
+    for (var i = 0; i < chunks.length; i++){ out.set(chunks[i], p); p += chunks[i].length; }
+    chunks = [];
+    return out;
+  }
+  return {addFrame: addFrame, finish: finish,
+    get framesDone(){ return framesDone; }};
+}
+/*ENCODER-CORE-END*/
+
 "use strict";
 var $ = function(id){ return document.getElementById(id); };
-var items = [];          // one entry per GIF/video in the post
+var items = [];
 var parsing = false;
-var pendingRaw = null;   // link pasted while a parse was still running
-var parseGen = 0;        // stale async work must not touch a newer parse
+var pendingRaw = null;
+var parseGen = 0;
 var lastParsedId = "";
+var makeQueue = [];
+var queueRunning = false;
+var workerBroken = false;
+var workerUrl = null;
+var openPreviewPos = -1;
 
 /* ---------- clock / theme ---------- */
 function tickClock(){
@@ -368,6 +769,8 @@ function fmtSize(n){
   if (n > 1048576) return (n / 1048576).toFixed(1) + " MB";
   return Math.max(1, Math.round(n / 1024)) + " KB";
 }
+function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+function cancelledError(){ var e = new Error("cancelled"); e.cancelled = true; return e; }
 function downloadBlob(blob, name){
   var url = URL.createObjectURL(blob);
   var a = document.createElement("a");
@@ -375,14 +778,10 @@ function downloadBlob(blob, name){
   a.style.display = "none";
   document.body.appendChild(a);
   a.click();
-  // Keep the URL alive: Android copies the blob asynchronously and an
-  // early revoke truncates the saved file.
   setTimeout(function(){ a.remove(); }, 60000);
   setTimeout(function(){ URL.revokeObjectURL(url); }, 10 * 60 * 1000);
 }
 async function saveBlob(blob, name){
-  // Phones: the share sheet ("保存到相册 / 文件") lands the GIF where the
-  // gallery sees it; a blob download inside an in-app WebView often doesn't.
   var coarse = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
   if (coarse && navigator.share && navigator.canShare){
     try{
@@ -400,13 +799,9 @@ async function saveBlob(blob, name){
 }
 
 /* ---------- X link parsing ----------
-   Root cause of "不能解析": the old endpoint api.fxtwitter.com/status/<id>
-   sends NO Access-Control-Allow-Origin header, so every browser fetch to
-   it is CORS-blocked. The v2 endpoint /2/status/<id> sends
-   Access-Control-Allow-Origin: * (verified 2026-12-24 against
-   Foxline9999/status/2136008474983305477). We race v2 + VxTwitter +
-   legacy FxTwitter with a timeout and take the first success, then retry
-   the whole race once — one slow/blocked source can't sink parsing. */
+   api.fxtwitter.com/status/<id> sends no CORS header (browser-blocked);
+   /2/status/<id> sends Access-Control-Allow-Origin: *. Race v2 +
+   VxTwitter + legacy with timeouts, retry the race once. */
 function extractTweetId(text){
   if (!text) return null;
   var m = String(text).match(/(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com)\/(?:#!\/)?[\w.]+\/status(?:es)?\/(\d+)/i);
@@ -451,22 +846,19 @@ function normalizeFxMedia(tweet){
     }).map(function(f){ return {url: f.url, bitrate: f.bitrate || 0}; });
     if (!formats.length) formats = [{url: m.url, bitrate: 0}];
     formats.sort(function(a, b){ return a.bitrate - b.bitrate; });
-    // Slow-network first: GIF output is small (<=360px, 8-10fps), so the
-    // LOWEST-bitrate variant is plenty. The old ">=700kbps" pick made a
-    // 5-GIF post download several MB per item at <1KB/s and every item
-    // failed. Keep every variant so a dead URL can fall through.
-    var pick = formats[0];
+    // Lowest-bitrate variant first: output is <=360px, so it is plenty,
+    // and on a slow link it is the difference between finishing and not.
     var dur = Number(m.duration) || 0;
-    if (dur > 600) dur = dur / 1000; // some sources report milliseconds
+    if (dur > 600) dur = dur / 1000;
     return {
-      type: m.type || "video", url: pick.url,
+      type: m.type || "video", url: formats[0].url,
       urls: formats.map(function(f){ return f.url; }),
       thumbnail: m.thumbnail_url || m.thumbnailUrl || "",
       width: Number(m.width) || 0, height: Number(m.height) || 0, duration: dur
     };
   });
 }
-function fromFx(tweet, id){
+function fromFx(tweet){
   if (!tweet) throw new Error("empty fx");
   return {
     authorName: tweet.author ? tweet.author.name : "",
@@ -477,16 +869,17 @@ function fromFx(tweet, id){
   };
 }
 function fetchTweetOnce(id){
-  var fx2 = fetchJson("https://api.fxtwitter.com/2/status/" + id, 25000).then(function(d){
-    return fromFx(d && (d.status || d.tweet), id);
+  var fx2 = fetchJson("https://api.fxtwitter.com/2/status/" + id, 20000).then(function(d){
+    return fromFx(d && (d.status || d.tweet));
   });
-  var vx = fetchJson("https://api.vxtwitter.com/Twitter/status/" + id, 25000).then(function(v){
+  var vx = fetchJson("https://api.vxtwitter.com/Twitter/status/" + id, 20000).then(function(v){
     var media = (v.media_extended || []).filter(function(m){
       return m.type === "gif" || m.type === "video";
     }).map(function(m){
       return {
         type: m.type, url: m.url, urls: [m.url], thumbnail: m.thumbnail_url || "",
-        width: m.size ? Number(m.size.width) || 0 : 0, height: m.size ? Number(m.size.height) || 0 : 0,
+        width: m.size ? Number(m.size.width) || 0 : 0,
+        height: m.size ? Number(m.size.height) || 0 : 0,
         duration: m.duration_millis ? Number(m.duration_millis) / 1000 : 0
       };
     });
@@ -495,17 +888,16 @@ function fetchTweetOnce(id){
       avatar: v.user_profile_image_url || "", text: v.text || "", media: media
     };
   });
-  var fx1 = fetchJson("https://api.fxtwitter.com/status/" + id, 25000).then(function(d){
+  var fx1 = fetchJson("https://api.fxtwitter.com/status/" + id, 20000).then(function(d){
     if (!d || d.code !== 200) throw new Error("fx " + (d && d.code));
-    return fromFx(d.tweet, id);
+    return fromFx(d.tweet);
   });
   return firstSuccess([fx2, vx, fx1]);
 }
 async function fetchTweet(id){
-  try{
-    return await fetchTweetOnce(id);
-  }catch(e){
-    await new Promise(function(r){ setTimeout(r, 800); });
+  try{ return await fetchTweetOnce(id); }
+  catch(e){
+    await sleep(800);
     return fetchTweetOnce(id);
   }
 }
@@ -517,55 +909,54 @@ async function parseLink(raw){
     return;
   }
   if (parsing){ pendingRaw = raw; return; }
-  // Same post already on screen: don't re-download and re-make everything
-  // just because the button was tapped again after auto-parse.
   if (id === lastParsedId && items.length && items[0].tweetId === id){
+    // Re-tapping 解析 on the same post: retry whatever is not done yet
+    // instead of re-downloading everything.
+    items.forEach(function(m){
+      if (m.state === "failed" || m.state === "cancelled" || m.state === "idle") enqueue(m, false);
+    });
     $("results").scrollIntoView({behavior: "smooth", block: "start"});
     return;
   }
   parsing = true;
-  var gen = ++parseGen;
   $("mainBtn").disabled = true;
   setStatus("解析中…", "", true);
   try{
     var tweet = await fetchTweet(id);
-    if (gen !== parseGen) return;
     if (!tweet.media.length){
+      cancelAll();
       lastParsedId = "";
       items = [];
       $("results").classList.add("hidden");
       setStatus("这条帖子没有 GIF / 视频", "err");
       return;
     }
+    // New post replaces the old one: stop any old download/encode first
+    // so nothing keeps burning CPU or bandwidth behind the new cards.
+    cancelAll();
+    parseGen++;
     lastParsedId = id;
     items = tweet.media.map(function(m, i){
       return {
         type: m.type, url: m.url, urls: m.urls || [m.url], thumbnail: m.thumbnail || "",
-        width: m.width, height: m.height,
-        duration: m.duration, index: i + 1, tweetId: id,
-        gifBlob: null, gifName: "wudaola-" + id + "-" + (i + 1) + ".gif",
-        making: false, failed: false, mp4Blob: null, dl: null, makePromise: null
+        width: m.width, height: m.height, duration: m.duration,
+        pos: i, index: i + 1, tweetId: id, gen: parseGen,
+        gifBlob: null, gifUrl: null, gifName: "wudaola-" + id + "-" + (i + 1) + ".gif",
+        state: "idle", cancel: false, mp4Blob: null, dl: null,
+        abortCtrl: null, session: null, stageText: "", pct: 0,
+        startedAt: 0, lastProgressAt: 0, outW: 0, outH: 0
       };
     });
     renderResults(tweet);
-    setStatus("解析成功，共 " + items.length + " 张，正在制作 GIF…", "ok");
+    setStatus("解析成功，共 " + items.length + " 张，逐张制作中…", "ok");
     $("results").scrollIntoView({behavior: "smooth", block: "start"});
-    // Make every GIF up front (sequentially, so phones don't choke), so
-    // each 保存 tap is a fresh user gesture the share sheet accepts.
-    for (var i = 0; i < items.length; i++){
-      if (gen !== parseGen) return;
-      await makeGif(i, gen);
-    }
-    if (gen !== parseGen) return;
-    var ok = items.filter(function(m){ return m.gifBlob; }).length;
-    setStatus(ok === items.length
-      ? "GIF 都做好了，逐张点「保存 GIF」"
-      : "做好 " + ok + " / " + items.length + " 张，没做好的点按钮重试",
-      ok ? "ok" : "err");
+    // Sequential auto-make, but the parse button is free again right
+    // away and every card can be cancelled or prioritised. (Before, the
+    // button stayed disabled until all GIFs finished, which read as a
+    // frozen page.)
+    items.forEach(function(m){ enqueue(m, false); });
   }catch(e){
-    if (gen === parseGen){
-      setStatus("解析失败：帖子可能私密/已删除，或网络不通，再点一次「解析」重试", "err");
-    }
+    setStatus("解析失败：帖子可能私密/已删除，或网络不通，再点一次「解析」重试", "err");
   }finally{
     parsing = false;
     $("mainBtn").disabled = false;
@@ -576,7 +967,16 @@ async function parseLink(raw){
   }
 }
 
+function smallThumb(url){
+  // Posters only need to be small; full-size thumbs of 5 cards compete
+  // with the MP4 download on a slow link.
+  if (url && /^https:\/\/pbs\.twimg\.com\//.test(url) && url.indexOf("?") < 0){
+    return url + "?name=small";
+  }
+  return url;
+}
 function renderResults(tweet){
+  openPreviewPos = -1;
   $("results").classList.remove("hidden");
   $("resultsSub").textContent = "共 " + items.length + " 张 GIF，逐张保存。保存前请确认你有权使用。";
   var tc = $("tweetCard");
@@ -588,72 +988,380 @@ function renderResults(tweet){
     (tweet.text ? '<p class="tweet-text">' + escapeHtml(tweet.text) + "</p>" : "");
   var grid = $("mediaGrid");
   grid.innerHTML = "";
-  items.forEach(function(m, i){
+  items.forEach(function(m){
+    var i = m.pos;
     var card = document.createElement("div");
     card.className = "mcard";
     card.style.animationDelay = Math.min(i, 8) * 70 + "ms";
     var tags = '<span class="tag blue">' + (items.length > 1 ? "GIF " + m.index + " / " + items.length : "GIF") + "</span>";
     if (m.width && m.height) tags += '<span class="tag">' + m.width + "×" + m.height + "</span>";
-    if (m.type === "video") tags += '<span class="tag yel">视频转 GIF（前 15 秒）</span>';
-    // Preview streams straight from X with NO crossorigin attribute and a
-    // poster image behind it, so it shows a picture immediately and plays
-    // even on a slow connection — never a black box. Conversion uses its
-    // own hidden video fed from a downloaded blob (see makeGif).
+    if (m.type === "video") tags += '<span class="tag yel">视频转 GIF（前 10 秒）</span>';
+    var thumb = smallThumb(m.thumbnail);
+    // Poster image only. The preview video loads on tap (and not while a
+    // GIF is being made, so it cannot starve the download), and the
+    // finished animated GIF is inserted only when 查看动图 is tapped —
+    // five auto-playing GIFs decoding at once froze scrolling.
     card.innerHTML =
       '<div class="prev">' +
-        (m.thumbnail ? '<img class="poster" src="' + escapeHtml(m.thumbnail) + '" alt="">' : "") +
+        (thumb ? '<img class="poster" loading="lazy" decoding="async" src="' + escapeHtml(thumb) + '" alt="">' : "") +
         '<video id="prev-' + i + '" data-src="' + escapeHtml(m.url) + '"' +
-        (m.thumbnail ? ' poster="' + escapeHtml(m.thumbnail) + '"' : "") +
+        (thumb ? ' poster="' + escapeHtml(thumb) + '"' : "") +
         ' loop muted playsinline preload="none" title="点一下播放预览"></video></div>' +
       '<div class="mbody">' +
         '<div class="mtags">' + tags + "</div>" +
         '<div class="progress" id="prog-' + i + '"><div class="bar" id="bar-' + i + '"></div></div>' +
         '<div class="prog-text" id="progtext-' + i + '"></div>' +
         '<div class="gif-out" id="out-' + i + '"></div>' +
-        '<button class="btn primary grow" id="save-' + i + '" disabled>制作 GIF 中…</button>' +
+        '<div class="btnrow">' +
+          '<button class="btn primary grow" id="save-' + i + '">制作 GIF</button>' +
+          '<button class="btn ghost" id="ghost-' + i + '" hidden></button>' +
+        "</div>" +
       "</div>";
     grid.appendChild(card);
-    card.querySelector("#save-" + i).addEventListener("click", function(){ onSave(i); });
+    card.querySelector("#save-" + i).addEventListener("click", function(){ onPrimary(m); });
+    card.querySelector("#ghost-" + i).addEventListener("click", function(){ onGhost(m); });
     var prev = card.querySelector("#prev-" + i);
     prev.addEventListener("click", function(){
-      // Preview loads only on tap: autoplaying previews of every item
-      // starved the GIF download itself on slow connections.
-      if (!prev.getAttribute("src")) prev.src = prev.getAttribute("data-src");
+      if (!prev.getAttribute("src")){
+        if (items.some(function(x){ return x.state === "making"; })){
+          toast("制作中，先别播预览，会抢下载网速");
+          return;
+        }
+        prev.src = prev.getAttribute("data-src");
+      }
       if (prev.paused) prev.play().catch(function(){});
       else prev.pause();
     });
+    updateCard(m);
   });
 }
-async function onSave(i){
-  var m = items[i];
-  if (!m || m.making) return;
-  if (!m.gifBlob){
-    await makeGif(i, parseGen);
-    if (!m.gifBlob) return;
+
+function isCurrent(m){ return items[m.pos] === m; }
+function updateCard(m){
+  if (!isCurrent(m)) return;
+  var btn = $("save-" + m.pos), ghost = $("ghost-" + m.pos);
+  if (!btn || !ghost) return;
+  ghost.hidden = true;
+  if (m.state === "queued"){
+    btn.disabled = false;
+    btn.textContent = "排队中…点我先做这张";
+    ghost.hidden = false; ghost.textContent = "取消";
+  } else if (m.state === "making"){
+    btn.disabled = true;
+    btn.textContent = "制作 GIF 中…";
+    ghost.hidden = false; ghost.textContent = "取消制作";
+  } else if (m.state === "done"){
+    btn.disabled = false;
+    btn.textContent = (items.length > 1 ? "保存第 " + m.index + " 张" : "保存 GIF") +
+      " · " + fmtSize(m.gifBlob.size);
+    ghost.hidden = false;
+    ghost.textContent = openPreviewPos === m.pos ? "收起动图" : "查看动图";
+  } else if (m.state === "failed"){
+    btn.disabled = false;
+    btn.textContent = "重试制作 GIF";
+  } else { // idle / cancelled
+    btn.disabled = false;
+    btn.textContent = "制作这一张 GIF";
   }
-  var how = await saveBlob(m.gifBlob, m.gifName);
-  if (how === "share") toast("已通过分享面板保存第 " + m.index + " 张");
-  else if (how === "download") toast("第 " + m.index + " 张已下载，相册里没有就去「下载」里看，或长按 GIF 保存");
 }
-function setProgress(i, pct, text){
-  var p = $("prog-" + i), bar = $("bar-" + i), t = $("progtext-" + i);
+function renderProgress(m){
+  if (!isCurrent(m)) return;
+  var p = $("prog-" + m.pos), bar = $("bar-" + m.pos), t = $("progtext-" + m.pos);
   if (!p) return;
-  p.classList.toggle("show", pct > 0 && pct < 100);
-  bar.style.width = Math.min(100, pct) + "%";
-  t.textContent = text || "";
+  p.classList.toggle("show", m.pct > 0 && m.pct < 100);
+  bar.style.width = Math.min(100, m.pct) + "%";
+  var txt = m.stageText || "";
+  if (m.state === "making" && m.startedAt){
+    var secs = Math.round((Date.now() - m.startedAt) / 1000);
+    if (secs >= 3) txt += " · 已用时 " + secs + " 秒";
+  }
+  t.textContent = txt;
+}
+function setStage(m, pct, text){
+  m.pct = pct;
+  m.stageText = text;
+  m.lastProgressAt = Date.now();
+  renderProgress(m);
 }
 
-/* ---------- MP4 -> GIF conversion ----------
-   Why the old version showed a black preview, "制作失败" and a button
-   stuck on 制作中: it converted using the preview <video> itself,
-   streaming from X. On a slow phone connection the video had not loaded
-   within the 15s wait (black box, then failure), and every frame seek
-   waited on the network again. The retry then sat in the same waits
-   with the old failure text still on screen.
-   Now: download the MP4 fully first (with progress and a stall timeout,
-   one automatic retry), then capture frames from a hidden video fed by
-   that local blob — seeks are instant and cannot stall on the network.
-   The preview video is never touched by conversion. */
+async function onPrimary(m){
+  if (m.state === "done"){
+    var how = await saveBlob(m.gifBlob, m.gifName);
+    if (how === "share") toast("已通过分享面板保存第 " + m.index + " 张");
+    else if (how === "download") toast("第 " + m.index + " 张已下载，相册里没有就去「下载」里看");
+    return;
+  }
+  if (m.state === "queued"){ enqueue(m, true); toast("第 " + m.index + " 张排到最前面"); return; }
+  if (m.state === "making") return;
+  enqueue(m, true);
+}
+function onGhost(m){
+  if (m.state === "queued" || m.state === "making"){ cancelItem(m); return; }
+  if (m.state === "done") togglePreview(m);
+}
+function togglePreview(m){
+  var out = $("out-" + m.pos);
+  if (!out) return;
+  if (openPreviewPos === m.pos){
+    out.innerHTML = ""; out.classList.remove("show");
+    openPreviewPos = -1;
+    updateCard(m);
+    return;
+  }
+  // Only one animated GIF in the DOM at a time.
+  if (openPreviewPos >= 0 && items[openPreviewPos]){
+    var prevOut = $("out-" + openPreviewPos);
+    if (prevOut){ prevOut.innerHTML = ""; prevOut.classList.remove("show"); }
+    var prevItem = items[openPreviewPos];
+    openPreviewPos = -1;
+    updateCard(prevItem);
+  }
+  if (!m.gifUrl) m.gifUrl = URL.createObjectURL(m.gifBlob);
+  out.innerHTML = '<img src="' + m.gifUrl + '" alt="第 ' + m.index + ' 张 GIF">' +
+    '<div class="hint">这就是做好的 .gif（' + fmtSize(m.gifBlob.size) + " · " +
+    m.outW + "×" + m.outH + "）。点「保存 GIF」，也可以长按这张图保存。</div>";
+  out.classList.add("show");
+  openPreviewPos = m.pos;
+  updateCard(m);
+}
+
+/* ---------- make queue (strictly one at a time) ---------- */
+function enqueue(m, front){
+  if (m.state === "done" || m.state === "making") return;
+  m.cancel = false;
+  var at = makeQueue.indexOf(m);
+  if (at >= 0) makeQueue.splice(at, 1);
+  if (front) makeQueue.unshift(m); else makeQueue.push(m);
+  m.state = "queued";
+  setStage(m, 1, "排队中，逐张制作…");
+  updateCard(m);
+  runQueue();
+}
+function cancelItem(m){
+  if (m.state === "queued"){
+    var at = makeQueue.indexOf(m);
+    if (at >= 0) makeQueue.splice(at, 1);
+    m.state = "cancelled";
+    setStage(m, 0, "已取消，点按钮可重新制作");
+    updateCard(m);
+    refreshOverallStatus();
+  } else if (m.state === "making"){
+    m.cancel = true;
+    setStage(m, m.pct, "取消中…");
+    if (m.abortCtrl) m.abortCtrl.abort();
+    if (m.session) m.session.abort();
+  }
+}
+function cancelAll(){
+  makeQueue = [];
+  items.forEach(function(m){
+    if (m.state === "making" || m.state === "queued"){
+      m.cancel = true;
+      if (m.abortCtrl) m.abortCtrl.abort();
+      if (m.session) m.session.abort();
+      m.state = "cancelled";
+    }
+    if (m.gifUrl){ URL.revokeObjectURL(m.gifUrl); m.gifUrl = null; }
+  });
+}
+async function runQueue(){
+  if (queueRunning) return;
+  queueRunning = true;
+  try{
+    while (makeQueue.length){
+      var m = makeQueue.shift();
+      if (m.state !== "queued" || !isCurrent(m)) continue;
+      await makeInner(m);
+    }
+  } finally {
+    queueRunning = false;
+    refreshOverallStatus();
+  }
+}
+function refreshOverallStatus(){
+  if (!items.length || parsing) return;
+  if (items.some(function(m){ return m.state === "making" || m.state === "queued"; })) return;
+  var done = items.filter(function(m){ return m.state === "done"; }).length;
+  if (!done && items.every(function(m){ return m.state === "idle"; })) return;
+  setStatus(done === items.length
+    ? "GIF 都做好了，逐张点「保存 GIF」"
+    : "做好 " + done + " / " + items.length + " 张，没做好的点按钮重试",
+    done ? "ok" : "err");
+}
+
+/* ---------- MP4 download (resumable) ----------
+   video.twimg.com allows CORS and Range (206 + preflight verified).
+   State lives on the item, so a stall/drop/retry resumes instead of
+   restarting. A 20s no-data stall aborts an attempt; up to 6 attempts
+   with backoff, progress text throughout, cancellable at any point. */
+async function downloadMp4(m){
+  if (m.mp4Blob) return m.mp4Blob;
+  if (!m.dl) m.dl = {chunks: [], received: 0, total: 0, urlIdx: 0};
+  var dl = m.dl, lastErr = null;
+  var startedAt = Date.now(), startBytes = dl.received, lastPaint = 0;
+  for (var attempt = 0; attempt < 6; attempt++){
+    if (m.cancel) throw cancelledError();
+    var url = m.urls[Math.min(dl.urlIdx, m.urls.length - 1)];
+    var ctrl = ("AbortController" in window) ? new AbortController() : null;
+    m.abortCtrl = ctrl;
+    var stallTimer = null;
+    var armStall = function(){
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(function(){ if (ctrl) ctrl.abort(); }, 20000);
+    };
+    try{
+      armStall();
+      var headers = {};
+      if (dl.received > 0) headers["Range"] = "bytes=" + dl.received + "-";
+      var resp = await fetch(url, {signal: ctrl ? ctrl.signal : undefined, headers: headers});
+      if (m.cancel) throw cancelledError();
+      if (resp.status === 416 && dl.received > 0){ dl.total = dl.received; break; }
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      if (dl.received > 0 && resp.status === 200){
+        dl.chunks = []; dl.received = 0; startBytes = 0; startedAt = Date.now();
+      }
+      var len = Number(resp.headers.get("content-length")) || 0;
+      if (len) dl.total = dl.received + len;
+      if (!resp.body || !resp.body.getReader){
+        var blob = await resp.blob();
+        if (m.cancel) throw cancelledError();
+        dl.chunks = [new Uint8Array(await blob.arrayBuffer())];
+        dl.received = blob.size; dl.total = blob.size;
+        break;
+      }
+      var reader = resp.body.getReader();
+      for (;;){
+        var part = await reader.read();
+        if (m.cancel){ try{ reader.cancel(); }catch(e){} throw cancelledError(); }
+        if (part.done) break;
+        armStall();
+        dl.chunks.push(part.value);
+        dl.received += part.value.length;
+        var now = Date.now();
+        if (now - lastPaint > 250){
+          lastPaint = now;
+          var secs = Math.max(1, (now - startedAt) / 1000);
+          var speed = (dl.received - startBytes) / secs;
+          var txt = "第 " + m.index + " 张下载中 " + fmtSize(dl.received) +
+            (dl.total ? " / " + fmtSize(dl.total) + "（" + Math.round(dl.received / dl.total * 100) + "%）" : "");
+          if (speed > 0) txt += " · " + (speed >= 1024 ? (speed / 1024).toFixed(1) + " KB/s" : Math.round(speed) + " B/s");
+          if (attempt > 0) txt += " · 断点续传";
+          setStage(m, Math.max(2, Math.round((dl.total ? dl.received / dl.total : 0) * 28)), txt);
+        } else {
+          m.lastProgressAt = now;
+        }
+      }
+      if (!dl.total || dl.received >= dl.total) break;
+      throw new Error("short read " + dl.received + "/" + dl.total);
+    }catch(e){
+      if (m.cancel || (e && e.cancelled)) throw cancelledError();
+      lastErr = e;
+      if (attempt === 5) break;
+      if (/^HTTP (403|404|410)/.test(String(e && e.message)) && dl.urlIdx < m.urls.length - 1){
+        dl.urlIdx++; dl.chunks = []; dl.received = 0; dl.total = 0;
+        startBytes = 0; startedAt = Date.now();
+      }
+      var wait = Math.min(6000, 1000 * Math.pow(2, attempt));
+      setStage(m, Math.max(2, Math.round((dl.total ? dl.received / dl.total : 0) * 28)),
+        "网络断了，" + Math.round(wait / 1000) + " 秒后断点续传（已下 " + fmtSize(dl.received) + "）");
+      await sleep(wait);
+    } finally {
+      clearTimeout(stallTimer);
+      if (m.abortCtrl === ctrl) m.abortCtrl = null;
+    }
+  }
+  if (!dl.received || (dl.total && dl.received < dl.total)){
+    throw lastErr || new Error("download incomplete");
+  }
+  m.mp4Blob = new Blob(dl.chunks, {type: "video/mp4"});
+  dl.chunks = [];
+  return m.mp4Blob;
+}
+
+/* ---------- encode session: Worker, with main-thread fallback ----------
+   Encoding used to run on the main thread (global median-cut scan +
+   per-pixel palette search + Map-based LZW + giant number arrays):
+   ~1s per GIF on a desktop CPU with 100ms+ blocking gaps, several
+   seconds per GIF on a phone, times five. Now frames stream one at a
+   time into a Worker; if Workers are blocked, the same encoder runs
+   on the main thread but yields after every frame. */
+function createEncodeSession(w, h, delayCs, onFrameDone){
+  if (!workerBroken && typeof Worker !== "undefined"){
+    try{ return workerSession(w, h, delayCs, onFrameDone); }
+    catch(e){ workerBroken = true; }
+  }
+  return mainSession(w, h, delayCs, onFrameDone);
+}
+function workerSession(w, h, delayCs, onFrameDone){
+  if (!workerUrl){
+    var src = $("gifWorkerSrc").textContent;
+    workerUrl = URL.createObjectURL(new Blob([src], {type: "text/javascript"}));
+  }
+  var worker = new Worker(workerUrl);
+  var inFlight = 0, waiters = [], finishResolve = null, finishReject = null, dead = null;
+  function fail(err, markBroken){
+    if (dead) return;
+    dead = err;
+    if (markBroken) workerBroken = true;
+    try{ worker.terminate(); }catch(e){}
+    waiters.splice(0).forEach(function(fn){ fn(); });
+    if (finishReject) finishReject(err);
+  }
+  worker.onmessage = function(e){
+    var d = e.data || {};
+    if (d.type === "frame"){
+      inFlight = Math.max(0, inFlight - 1);
+      onFrameDone(d.done);
+      var wake = waiters.shift();
+      if (wake) wake();
+    } else if (d.type === "done"){
+      try{ worker.terminate(); }catch(err){}
+      if (finishResolve) finishResolve(new Blob([d.buf], {type: "image/gif"}));
+    } else if (d.type === "error"){
+      fail(new Error(d.message || "worker error"), true);
+    }
+  };
+  worker.onerror = function(e){ fail(new Error("worker blocked"), true); };
+  worker.postMessage({type: "init", w: w, h: h, delayCs: delayCs});
+  return {
+    push: function(rgba){
+      if (dead) return Promise.reject(dead);
+      inFlight++;
+      worker.postMessage({type: "frame", buf: rgba.buffer}, [rgba.buffer]);
+      if (inFlight < 3) return Promise.resolve();
+      return new Promise(function(resolve){
+        waiters.push(function(){ resolve(); });
+      }).then(function(){ if (dead) throw dead; });
+    },
+    finish: function(){
+      if (dead) return Promise.reject(dead);
+      return new Promise(function(resolve, reject){
+        finishResolve = resolve; finishReject = reject;
+        worker.postMessage({type: "finish"});
+      });
+    },
+    abort: function(){ fail(cancelledError()); }
+  };
+}
+function mainSession(w, h, delayCs, onFrameDone){
+  var enc = createGifEncoder(w, h, delayCs);
+  var aborted = false;
+  return {
+    push: async function(rgba){
+      if (aborted) throw cancelledError();
+      var n = enc.addFrame(rgba);
+      onFrameDone(n);
+      await sleep(0); // yield so the page stays responsive
+    },
+    finish: async function(){
+      if (aborted) throw cancelledError();
+      return new Blob([enc.finish()], {type: "image/gif"});
+    },
+    abort: function(){ aborted = true; }
+  };
+}
+
+/* ---------- capture frames from the downloaded MP4 ---------- */
 function waitEvent(el, name, ms){
   return new Promise(function(resolve, reject){
     var done = false;
@@ -671,376 +1379,160 @@ function waitEvent(el, name, ms){
     el.addEventListener("error", onErr);
   });
 }
-function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
-
-// Resumable MP4 download. State (chunks + bytes received) lives on the
-// item, so a stall / drop / retry resumes with a Range request instead
-// of starting over — verified against video.twimg.com (206 Partial
-// Content, CORS allows the origin; Content-Range is NOT exposed to JS,
-// so the total is derived from Content-Length + bytes already held).
-// No total deadline: only a 45s no-data stall aborts an attempt, then
-// it auto-retries with backoff up to 10 times. On a 0.77KB/s link a
-// 46KB GIF takes ~60s of steady trickle and now simply finishes.
-async function downloadMp4(m, onProgress){
-  if (m.mp4Blob) return m.mp4Blob;
-  if (!m.dl) m.dl = {chunks: [], received: 0, total: 0, urlIdx: 0};
-  var dl = m.dl, lastErr = null;
-  var startedAt = Date.now(), startBytes = dl.received;
-  for (var attempt = 0; attempt < 10; attempt++){
-    var url = m.urls[Math.min(dl.urlIdx, m.urls.length - 1)];
-    var ctrl = ("AbortController" in window) ? new AbortController() : null;
-    var stallTimer = null;
-    var armStall = function(){
-      clearTimeout(stallTimer);
-      stallTimer = setTimeout(function(){ if (ctrl) ctrl.abort(); }, 45000);
-    };
-    try{
-      armStall();
-      var headers = {};
-      if (dl.received > 0) headers["Range"] = "bytes=" + dl.received + "-";
-      var resp = await fetch(url, {signal: ctrl ? ctrl.signal : undefined, headers: headers});
-      if (resp.status === 416 && dl.received > 0){
-        // Already hold every byte.
-        dl.total = dl.received;
-        break;
-      }
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
-      if (dl.received > 0 && resp.status === 200){
-        // Server ignored Range: restart cleanly rather than corrupt.
-        dl.chunks = []; dl.received = 0; startBytes = 0; startedAt = Date.now();
-      }
-      var len = Number(resp.headers.get("content-length")) || 0;
-      if (len) dl.total = dl.received + len;
-      if (!resp.body || !resp.body.getReader){
-        var blob = await resp.blob();
-        dl.chunks = [new Uint8Array(await blob.arrayBuffer())];
-        dl.received = blob.size; dl.total = blob.size;
-        onProgress(1, dl.received, dl.total, 0, attempt);
-        break;
-      }
-      var reader = resp.body.getReader();
-      for (;;){
-        var part = await reader.read();
-        if (part.done) break;
-        armStall();
-        dl.chunks.push(part.value);
-        dl.received += part.value.length;
-        var secs = Math.max(1, (Date.now() - startedAt) / 1000);
-        var speed = (dl.received - startBytes) / secs;
-        onProgress(dl.total ? dl.received / dl.total : 0, dl.received, dl.total, speed, attempt);
-      }
-      if (!dl.total || dl.received >= dl.total) break;
-      throw new Error("short read " + dl.received + "/" + dl.total);
-    }catch(e){
-      lastErr = e;
-      if (attempt === 9) break;
-      // A hard HTTP error on one variant: fall through to the next.
-      if (/^HTTP (403|404|410)/.test(String(e && e.message)) && dl.urlIdx < m.urls.length - 1){
-        dl.urlIdx++; dl.chunks = []; dl.received = 0; dl.total = 0;
-        startBytes = 0; startedAt = Date.now();
-      }
-      onProgress(dl.total ? dl.received / dl.total : 0, dl.received, dl.total, 0, attempt + 1);
-      await sleep(Math.min(8000, 1000 * Math.pow(2, attempt)));
-    } finally {
-      clearTimeout(stallTimer);
-    }
-  }
-  if (!dl.received || (dl.total && dl.received < dl.total)){
-    throw lastErr || new Error("download incomplete");
-  }
-  m.mp4Blob = new Blob(dl.chunks, {type: "video/mp4"});
-  return m.mp4Blob;
-}
-
-async function captureFrames(video, m, i, gen, opts){
-  if (video.readyState < 2) await waitEvent(video, "loadeddata", 90000);
-  if (!video.videoWidth) throw new Error("video not loaded");
-  // Wake the decoder: some Android WebViews hand back black frames from
-  // a video that has never actually played.
-  try{ await video.play(); await sleep(120); }catch(e){}
-  video.pause();
-  var duration = isFinite(video.duration) && video.duration > 0 ? video.duration : (m.duration || 3);
-  var segLen = Math.min(duration, 15);
-  // Small + light: 360px/10fps single, 320px/8fps when several GIFs
-  // queue up (opts from makeGif); a failed capture retries at 256/6.
-  var fps = (opts && opts.fps) || (segLen <= 10 ? 10 : 8);
-  var w = Math.min((opts && opts.maxW) || 360, video.videoWidth);
-  if (w % 2) w--;
-  var h = Math.max(2, Math.round(video.videoHeight * w / video.videoWidth));
-  if (h % 2) h--;
-  var frameCount = Math.max(2, Math.min(100, Math.round(segLen * fps)));
-  var canvas = document.createElement("canvas");
-  canvas.width = w; canvas.height = h;
-  var ctx = canvas.getContext("2d", {willReadFrequently: true});
-  var frames = [];
-  for (var f = 0; f < frameCount; f++){
-    if (gen !== parseGen) throw new Error("superseded");
-    var t = segLen * f / frameCount;
-    video.currentTime = Math.min(t, Math.max(0, duration - 0.05));
-    await waitEvent(video, "seeked", 20000);
-    await new Promise(function(r){ requestAnimationFrame(r); });
-    ctx.drawImage(video, 0, 0, w, h);
-    var data = ctx.getImageData(0, 0, w, h).data;
-    if (f === 0){
-      // Refuse to ship an all-black GIF: give the decoder one more
-      // chance (play briefly, seek back) before giving up.
-      var sum = 0;
-      for (var p = 0; p < data.length; p += 3972) sum += data[p] + data[p + 1] + data[p + 2];
-      if (sum === 0){
-        try{ await video.play(); await sleep(350); }catch(e){}
-        video.pause();
-        video.currentTime = 0;
-        await waitEvent(video, "seeked", 20000);
-        ctx.drawImage(video, 0, 0, w, h);
-        data = ctx.getImageData(0, 0, w, h).data;
-        sum = 0;
-        for (var p2 = 0; p2 < data.length; p2 += 3972) sum += data[p2] + data[p2 + 1] + data[p2 + 2];
-        if (sum === 0) throw new Error("black frames");
-      }
-    }
-    frames.push(data);
-    setProgress(i, 30 + Math.round((f + 1) / frameCount * 45),
-      "第 " + m.index + " 张制作中 " + (f + 1) + " / " + frameCount + " 帧");
-  }
-  return {frames: frames, w: w, h: h, delayCs: Math.round(100 / fps)};
-}
-
-// Strictly serial queue: one GIF at a time, even if the user taps
-// retry on several cards. Parallel downloads on a slow link made
-// every item time out together.
-var makeQueue = Promise.resolve();
-function makeGif(i, gen){
-  var m = items[i];
-  if (!m || m.gifBlob) return Promise.resolve();
-  if (m.makePromise) return m.makePromise;
-  if (gen === undefined) gen = parseGen;
-  var btn = $("save-" + i);
-  if (btn){ btn.disabled = true; btn.textContent = "排队制作中…"; }
-  setProgress(i, 1, "排队中，逐张制作（慢网也不怕）…");
-  m.makePromise = makeQueue.then(function(){ return makeGifInner(i, gen); });
-  makeQueue = m.makePromise.catch(function(){});
-  return m.makePromise;
-}
-
-async function makeGifInner(i, gen){
-  var m = items[i];
-  if (!m || m.gifBlob){ if (m) m.makePromise = null; return; }
-  m.making = true; m.failed = false;
-  var btn = $("save-" + i);
-  if (btn){ btn.disabled = true; btn.textContent = "制作 GIF 中…"; }
-  var conv = null, blobUrl = null;
+async function seekTo(video, t){
+  video.currentTime = t;
   try{
-    var mp4 = await downloadMp4(m, function(frac, bytes, total, speed, retry){
-      if (gen !== parseGen) return;
-      var txt = "第 " + m.index + " 张下载中 " + fmtSize(bytes) +
-        (total ? " / " + fmtSize(total) + "（" + Math.round(frac * 100) + "%）" : "");
-      if (speed > 0) txt += " · " + (speed >= 1024 ? (speed / 1024).toFixed(1) + " KB/s" : Math.round(speed) + " B/s");
-      if (retry > 0) txt += " · 断点续传重试 " + retry;
-      setProgress(i, Math.max(1, Math.round(frac * 28)), txt);
+    await waitEvent(video, "seeked", 8000);
+  }catch(e){
+    // Some Android WebViews never fire seeked for a tiny jump; if a
+    // frame is already available, use it instead of hanging 20s/frame.
+    if (video.readyState < 2) throw e;
+  }
+}
+async function captureEncode(m, mp4, tier){
+  var conv = document.createElement("video");
+  conv.className = "conv-video";
+  conv.muted = true;
+  conv.setAttribute("muted", "");
+  conv.setAttribute("playsinline", "");
+  conv.preload = "auto";
+  document.body.appendChild(conv);
+  var blobUrl = URL.createObjectURL(mp4);
+  var session = null;
+  try{
+    conv.src = blobUrl;
+    await waitEvent(conv, "loadedmetadata", 20000);
+    if (m.cancel) throw cancelledError();
+    if (!conv.videoWidth) throw new Error("video not loaded");
+    // Wake the decoder (some WebViews return black frames otherwise),
+    // but never await play() without a timeout: a play() promise that
+    // never settles was one of the literal hangs.
+    try{
+      await Promise.race([conv.play(), sleep(2500)]);
+      await sleep(100);
+    }catch(e){}
+    conv.pause();
+    var duration = isFinite(conv.duration) && conv.duration > 0 ? conv.duration : (m.duration || 3);
+    var segLen = Math.min(duration, m.type === "video" ? 10 : 12);
+    var fps = tier.fps;
+    var frameCount = Math.max(2, Math.min(72, Math.round(segLen * fps)));
+    var delayCs = Math.max(2, Math.round(segLen * 100 / frameCount));
+    var w = Math.min(tier.maxW, conv.videoWidth);
+    if (w % 2) w--;
+    var h = Math.max(2, Math.round(conv.videoHeight * w / conv.videoWidth));
+    if (h % 2) h--;
+    var canvas = document.createElement("canvas");
+    canvas.width = w; canvas.height = h;
+    var ctx = canvas.getContext("2d", {willReadFrequently: true});
+    session = createEncodeSession(w, h, delayCs, function(done){
+      setStage(m, 30 + Math.round(done / frameCount * 66),
+        "第 " + m.index + " 张编码中 " + done + " / " + frameCount + " 帧");
     });
-    if (gen !== parseGen) return;
+    m.session = session;
+    for (var f = 0; f < frameCount; f++){
+      if (m.cancel) throw cancelledError();
+      var t = segLen * f / frameCount;
+      await seekTo(conv, Math.min(t, Math.max(0, duration - 0.05)));
+      if (m.cancel) throw cancelledError();
+      ctx.drawImage(conv, 0, 0, w, h);
+      var data = ctx.getImageData(0, 0, w, h).data;
+      if (f === 0){
+        var sum = 0;
+        for (var p = 0; p < data.length; p += 3972) sum += data[p] + data[p + 1] + data[p + 2];
+        if (sum === 0){
+          try{
+            await Promise.race([conv.play(), sleep(2500)]);
+            await sleep(300);
+          }catch(e){}
+          conv.pause();
+          await seekTo(conv, 0);
+          ctx.drawImage(conv, 0, 0, w, h);
+          data = ctx.getImageData(0, 0, w, h).data;
+          sum = 0;
+          for (var p2 = 0; p2 < data.length; p2 += 3972) sum += data[p2] + data[p2 + 1] + data[p2 + 2];
+          if (sum === 0) throw new Error("black frames");
+        }
+      }
+      setStage(m, 30 + Math.round((f + 1) / frameCount * 66),
+        "第 " + m.index + " 张抽帧编码 " + (f + 1) + " / " + frameCount + " 帧");
+      await session.push(data);
+    }
+    if (m.cancel) throw cancelledError();
+    var blob = await session.finish();
+    if (!blob || blob.size < 100) throw new Error("empty gif");
+    m.outW = w; m.outH = h;
+    return blob;
+  } finally {
+    if (session && m.session === session) m.session = null;
+    conv.removeAttribute("src");
+    try{ conv.load(); }catch(e){}
+    conv.remove();
+    URL.revokeObjectURL(blobUrl);
+  }
+}
+
+async function makeInner(m){
+  m.state = "making";
+  m.cancel = false;
+  m.startedAt = Date.now();
+  m.lastProgressAt = Date.now();
+  updateCard(m);
+  // Heartbeat + watchdog: elapsed time keeps ticking so the card never
+  // looks frozen, and any stage silent for 35s is aborted into a
+  // retryable failure instead of hanging forever.
+  var watchdog = setInterval(function(){
+    if (m.state !== "making"){ clearInterval(watchdog); return; }
+    renderProgress(m);
+    if (Date.now() - m.lastProgressAt > 35000 && !m.cancel){
+      m.cancel = true;
+      m.stuck = true;
+      if (m.abortCtrl) m.abortCtrl.abort();
+      if (m.session) m.session.abort();
+    }
+  }, 1000);
+  try{
+    var mp4 = await downloadMp4(m);
+    if (m.cancel) throw cancelledError();
     if (!mp4.size) throw new Error("empty download");
-    // Capture tiers: normal, then a lighter pass if the phone chokes.
     var tiers = items.length > 1
       ? [{maxW: 320, fps: 8}, {maxW: 256, fps: 6}]
       : [{maxW: 360, fps: 10}, {maxW: 256, fps: 6}];
-    var captured = null, lastErr = null;
-    for (var t = 0; t < tiers.length && !captured; t++){
+    var blob = null, lastErr = null;
+    for (var t = 0; t < tiers.length && !blob; t++){
       try{
-        conv = document.createElement("video");
-        conv.className = "conv-video";
-        conv.muted = true;
-        conv.setAttribute("muted", "");
-        conv.setAttribute("playsinline", "");
-        conv.preload = "auto";
-        document.body.appendChild(conv);
-        blobUrl = URL.createObjectURL(mp4); // cached: no re-download
-        conv.src = blobUrl;
-        if (t > 0) setProgress(i, 30, "换小尺寸再试一次…");
-        captured = await captureFrames(conv, m, i, gen, tiers[t]);
+        if (t > 0) setStage(m, 30, "换小尺寸再试一次…");
+        blob = await captureEncode(m, mp4, tiers[t]);
       }catch(e){
+        if (m.cancel || (e && e.cancelled)) throw cancelledError();
         lastErr = e;
-        if (gen !== parseGen) throw e;
-      } finally {
-        if (conv){ conv.removeAttribute("src"); conv.load(); conv.remove(); conv = null; }
-        if (blobUrl){ URL.revokeObjectURL(blobUrl); blobUrl = null; }
       }
     }
-    if (!captured) throw lastErr || new Error("convert failed");
-    if (gen !== parseGen) return;
-    setProgress(i, 78, "编码 GIF 中…");
-    m.gifBlob = await encodeGif(captured.frames, captured.w, captured.h, captured.delayCs,
-      function(frac){
-        if (gen === parseGen) setProgress(i, 78 + Math.round(frac * 22), "编码 GIF 中…");
-      }, items.length > 1 ? 128 : 160);
-    if (gen !== parseGen) return;
-    var url = URL.createObjectURL(m.gifBlob);
-    var out = $("out-" + i);
-    if (out){
-      out.innerHTML = '<img src="' + url + '" alt="第 ' + m.index + ' 张 GIF">' +
-        '<div class="hint">这就是做好的 .gif（' + fmtSize(m.gifBlob.size) + " · " +
-        captured.w + "×" + captured.h + "）。点下面按钮保存，也可以长按这张图保存。</div>";
-      out.classList.add("show");
-    }
-    setProgress(i, 100, "");
+    if (!blob) throw lastErr || new Error("convert failed");
+    m.gifBlob = blob;
+    m.state = "done";
+    var secs = Math.max(1, Math.round((Date.now() - m.startedAt) / 1000));
+    setStage(m, 100, "做好了 · " + fmtSize(blob.size) + " · " + m.outW + "×" + m.outH +
+      " · 用时 " + secs + " 秒，点下面保存");
   }catch(e){
-    if (gen !== parseGen) return;
-    m.failed = true;
-    var held = m.dl && m.dl.received
-      ? "已下载 " + fmtSize(m.dl.received) + (m.dl.total ? " / " + fmtSize(m.dl.total) : "") + "，点重试会从断点接着下"
-      : "点按钮重试";
-    setProgress(i, 0, "这张还没做成（网络太慢）。" + held);
-  }finally{
-    if (conv){ conv.removeAttribute("src"); conv.load(); conv.remove(); }
-    if (blobUrl) URL.revokeObjectURL(blobUrl);
-    m.making = false;
-    m.makePromise = null;
-    if (gen === parseGen){
-      var b = $("save-" + i);
-      if (b){
-        b.disabled = false;
-        b.textContent = m.gifBlob
-          ? "保存 GIF" + (items.length > 1 ? "（第 " + m.index + " 张）" : "") + " · " + fmtSize(m.gifBlob.size)
-          : "重试制作 GIF";
-      }
-    }
-  }
-}
-
-/* ---------- GIF encoder (median-cut palette + LZW) ---------- */
-/*ENCODER-START*/
-function medianCutPalette(samples, maxColors){
-  var boxes = [samples];
-  while (boxes.length < maxColors){
-    var bi = -1, bestRange = -1, bestCh = 0;
-    for (var i = 0; i < boxes.length; i++){
-      var box = boxes[i];
-      if (box.length < 2) continue;
-      var mn = [255,255,255], mx = [0,0,0];
-      for (var j = 0; j < box.length; j++){
-        var p = box[j];
-        for (var ch = 0; ch < 3; ch++){
-          if (p[ch] < mn[ch]) mn[ch] = p[ch];
-          if (p[ch] > mx[ch]) mx[ch] = p[ch];
-        }
-      }
-      for (var ch2 = 0; ch2 < 3; ch2++){
-        var range = mx[ch2] - mn[ch2];
-        if (range > bestRange){ bestRange = range; bi = i; bestCh = ch2; }
-      }
-    }
-    if (bi < 0 || bestRange <= 0) break;
-    var target = boxes.splice(bi, 1)[0];
-    target.sort(function(a, b){ return a[bestCh] - b[bestCh]; });
-    var mid = Math.floor(target.length / 2);
-    boxes.push(target.slice(0, mid));
-    boxes.push(target.slice(mid));
-  }
-  return boxes.filter(function(b){ return b.length; }).map(function(box){
-    var r = 0, g = 0, bl = 0;
-    box.forEach(function(p){ r += p[0]; g += p[1]; bl += p[2]; });
-    var n = box.length;
-    return [Math.round(r / n), Math.round(g / n), Math.round(bl / n)];
-  });
-}
-function gifLzw(indices){
-  var minCode = 8, clear = 256, eoi = 257;
-  var out = [], cur = 0, curBits = 0;
-  var dict, nextCode, codeSize;
-  function reset(){
-    dict = new Map(); nextCode = 258; codeSize = minCode + 1;
-  }
-  function emit(code){
-    cur |= code << curBits; curBits += codeSize;
-    while (curBits >= 8){ out.push(cur & 255); cur >>= 8; curBits -= 8; }
-  }
-  reset(); emit(clear);
-  var prefix = indices[0];
-  for (var i = 1; i < indices.length; i++){
-    var k = indices[i];
-    var key = (prefix << 8) | k;
-    var existing = dict.get(key);
-    if (existing !== undefined){
-      prefix = existing;
+    if (m.cancel || (e && e.cancelled)){
+      m.state = "cancelled";
+      setStage(m, 0, m.stuck
+        ? "这张卡住了已自动停下，点按钮重试（已下载的部分不用重下）"
+        : "已取消，点按钮可重新制作");
+      m.stuck = false;
     } else {
-      emit(prefix);
-      if (nextCode < 4096){
-        dict.set(key, nextCode++);
-        if (nextCode - 1 >= (1 << codeSize) && codeSize < 12) codeSize++;
-      } else {
-        emit(clear); reset();
-      }
-      prefix = k;
+      m.state = "failed";
+      var held = m.dl && m.dl.received && !m.mp4Blob
+        ? "已下载 " + fmtSize(m.dl.received) + (m.dl.total ? " / " + fmtSize(m.dl.total) : "") + "，重试会从断点接着下"
+        : "点按钮重试";
+      setStage(m, 0, "这张还没做成。" + held);
     }
+  } finally {
+    clearInterval(watchdog);
+    m.cancel = false;
+    updateCard(m);
   }
-  emit(prefix); emit(eoi);
-  if (curBits > 0) out.push(cur & 255);
-  return out;
 }
-// Async and chunked per frame: encoding a whole GIF in one synchronous
-// run froze the page on phones, which looked exactly like a hang.
-async function encodeGif(frames, w, h, delayCs, onProgress, maxColors){
-  var samples = [];
-  var totalPx = w * h;
-  var step = Math.max(1, Math.floor(totalPx * frames.length / 24000));
-  var counter = 0;
-  frames.forEach(function(data){
-    for (var i = 0; i < totalPx; i++){
-      if ((counter++ % step) === 0){
-        var o = i * 4;
-        samples.push([data[o], data[o + 1], data[o + 2]]);
-      }
-    }
-  });
-  var palette = medianCutPalette(samples, maxColors || 160);
-  while (palette.length < 256) palette.push([0, 0, 0]);
-  var cache = new Int16Array(32768).fill(-1);
-  function nearest(r, g, b){
-    var key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
-    var hit = cache[key];
-    if (hit >= 0) return hit;
-    var best = 0, bestD = Infinity;
-    for (var i = 0; i < 256; i++){
-      var p = palette[i];
-      var dr = r - p[0], dg = g - p[1], db = b - p[2];
-      var d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
-      if (d < bestD){ bestD = d; best = i; if (d === 0) break; }
-    }
-    cache[key] = best;
-    return best;
-  }
-  var bytes = [];
-  function pushStr(s){ for (var i = 0; i < s.length; i++) bytes.push(s.charCodeAt(i)); }
-  function push16(v){ bytes.push(v & 255, (v >> 8) & 255); }
-  pushStr("GIF89a"); push16(w); push16(h);
-  bytes.push(0xF7, 0, 0);
-  palette.forEach(function(p){ bytes.push(p[0], p[1], p[2]); });
-  bytes.push(0x21, 0xFF, 11); pushStr("NETSCAPE2.0");
-  bytes.push(3, 1, 0, 0, 0);
-  for (var fi = 0; fi < frames.length; fi++){
-    var data = frames[fi];
-    bytes.push(0x21, 0xF9, 4, 0); push16(delayCs); bytes.push(0, 0);
-    bytes.push(0x2C); push16(0); push16(0); push16(w); push16(h); bytes.push(0);
-    var indices = new Uint8Array(totalPx);
-    for (var i = 0; i < totalPx; i++){
-      var o = i * 4;
-      indices[i] = nearest(data[o], data[o + 1], data[o + 2]);
-    }
-    var compressed = gifLzw(indices);
-    bytes.push(8);
-    for (var j = 0; j < compressed.length; j += 255){
-      var chunk = compressed.slice(j, j + 255);
-      bytes.push(chunk.length);
-      for (var k = 0; k < chunk.length; k++) bytes.push(chunk[k]);
-    }
-    bytes.push(0);
-    if (onProgress) onProgress((fi + 1) / frames.length);
-    if (fi % 2 === 1) await sleep(0); // let the progress bar paint
-  }
-  bytes.push(0x3B);
-  return new Blob([new Uint8Array(bytes)], {type: "image/gif"});
-}
-/*ENCODER-END*/
 
 /* ---------- input / paste ---------- */
 var input = $("linkInput");
@@ -1061,7 +1553,14 @@ input.addEventListener("keydown", function(e){
   if (e.key === "Enter"){ e.preventDefault(); parseLink(input.value); }
 });
 $("clearBtn").addEventListener("click", function(){
-  input.value = ""; lastParsedId = ""; syncMainBtn(); input.focus();
+  input.value = "";
+  lastParsedId = "";
+  cancelAll();
+  items = [];
+  $("results").classList.add("hidden");
+  setStatus("");
+  syncMainBtn();
+  input.focus();
 });
 $("mainBtn").addEventListener("click", async function(){
   if (input.value.trim()){ parseLink(input.value); return; }
