@@ -295,7 +295,7 @@
         <li>回到这里点「粘贴」，或把链接粘进输入框，自动解析。</li>
         <li>先预览，点哪张「保存 GIF」就转换并保存哪张；多张逐张点，不点的不转换。</li>
       </ol>
-      <p>解析不到？帖子可能是私密、已删除，或没有 GIF。手机上保存会弹出分享面板，选「保存到相册/文件」；也可以长按做好的 GIF 图片保存。视频帖子会转前 10 秒。</p>
+      <p>解析不到？帖子可能是私密、已删除，或没有 GIF。点保存会直接下载到手机，去浏览器「下载」里找；也可以点「查看动图」后长按图片保存。视频帖子会转前 10 秒。</p>
       <p>隐私：X 链接会发给 FxTwitter / VxTwitter 解析媒体地址，GIF 转换只在你的浏览器里完成。</p>
     </div>
   </details>
@@ -776,28 +776,19 @@ function fmtSize(n){
 function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
 function cancelledError(){ var e = new Error("cancelled"); e.cancelled = true; return e; }
 function downloadBlob(blob, name){
+  // Direct browser download, like gifnom: a blob URL + a[download]
+  // click. No share sheet — that was getting blocked / going nowhere
+  // on the user's phone, while a plain download lands in 下载.
   var url = URL.createObjectURL(blob);
   var a = document.createElement("a");
   a.href = url; a.download = name; a.rel = "noopener";
-  a.style.display = "none";
+  a.style.position = "fixed"; a.style.left = "-9999px"; a.style.top = "0";
   document.body.appendChild(a);
   a.click();
   setTimeout(function(){ a.remove(); }, 60000);
   setTimeout(function(){ URL.revokeObjectURL(url); }, 10 * 60 * 1000);
 }
-async function saveBlob(blob, name){
-  var coarse = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
-  if (coarse && navigator.share && navigator.canShare){
-    try{
-      var file = new File([blob], name, {type: blob.type || "image/gif"});
-      if (navigator.canShare({files: [file]})){
-        await navigator.share({files: [file]});
-        return "share";
-      }
-    }catch(e){
-      if (e && e.name === "AbortError") return "abort";
-    }
-  }
+function saveBlob(blob, name){
   downloadBlob(blob, name);
   return "download";
 }
@@ -1096,9 +1087,8 @@ function setStage(m, pct, text){
 
 async function onPrimary(m){
   if (m.state === "done"){
-    var how = await saveBlob(m.gifBlob, m.gifName);
-    if (how === "share") toast("已通过分享面板保存第 " + m.index + " 张");
-    else if (how === "download") toast("第 " + m.index + " 张已下载，相册里没有就去「下载」里看");
+    saveBlob(m.gifBlob, m.gifName);
+    toast("第 " + m.index + " 张已开始下载，去浏览器「下载」里看");
     return;
   }
   if (m.state === "queued"){ m.saveAfterMake = true; enqueue(m, true); toast("第 " + m.index + " 张排到最前面"); return; }
@@ -1532,12 +1522,10 @@ async function makeInner(m){
       " · 用时 " + secs + " 秒");
     updateCard(m);
     if (m.saveAfterMake && isCurrent(m)){
-      // The tap was 保存 GIF, so save right away; if the share sheet is
-      // dismissed, the button below still saves the finished GIF.
-      var how = await saveBlob(m.gifBlob, m.gifName);
-      if (how === "share") toast("第 " + m.index + " 张已保存");
-      else if (how === "download") toast("第 " + m.index + " 张已下载，相册里没有就去「下载」里看");
-      else setStage(m, 100, "转换好了 · " + fmtSize(blob.size) + "，点下面「保存」存到手机");
+      // The tap was 保存 GIF, so download right away, no share sheet.
+      // The button below re-downloads the finished GIF any time.
+      saveBlob(m.gifBlob, m.gifName);
+      toast("第 " + m.index + " 张已开始下载，去浏览器「下载」里看");
     }
   }catch(e){
     if (m.cancel || (e && e.cancelled)){
